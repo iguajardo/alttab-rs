@@ -1,0 +1,602 @@
+use crate::config::Config;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+pub type WindowId = u32;
+pub type Pid = i32;
+pub type SpaceId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub const SLS_ATTR_ORDERED: u64 = 0x2;
+pub const SLS_TAG_STANDARD_MASK: u64 = 0x0300_0000_0000_0000;
+pub const SLS_TAG_MINIMIZED: u64 = 0x0400_0000_0000_0000;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub pid: Pid,
+    pub app_name: String,
+    pub bundle_id: String,
+    pub title: String,
+    pub bounds: Rect,
+    pub space_ids: Vec<SpaceId>,
+    pub space_label: Option<String>,
+    pub is_on_current_space: bool,
+    pub is_minimized: bool,
+    pub is_hidden: bool,
+    pub layer: i32,
+    pub alpha: f64,
+    pub last_focused_seq: u64,
+    #[serde(default)]
+    pub parent_id: WindowId,
+    #[serde(default)]
+    pub sls_attrs: u64,
+    #[serde(default)]
+    pub sls_tags: u64,
+    #[serde(default)]
+    pub has_sls_info: bool,
+    #[serde(default)]
+    pub ax_role: Option<String>,
+    #[serde(default)]
+    pub ax_subrole: Option<String>,
+}
+
+const IGNORED_BUNDLE_IDS: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.WindowManager",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.Spotlight",
+    "com.apple.screencaptureui",
+];
+
+const IGNORED_OWNER_NAMES: &[&str] = &[
+    "Window Server",
+    "Spotlight",
+    "Control Center",
+    "Notification Center",
+    "Dock",
+    "WindowManager",
+];
+
+pub fn is_switchable_window(
+    win: &WindowInfo,
+    own_pid: Pid,
+    include_other_spaces: bool,
+    include_minimized: bool,
+) -> bool {
+    if win.pid == own_pid || win.id == 0 {
+        return false;
+    }
+    if win.layer != 0 {
+        return false;
+    }
+    if win.alpha <= 0.01 {
+        return false;
+    }
+    if win.bounds.width < 50.0 || win.bounds.height < 50.0 {
+        return false;
+    }
+    if IGNORED_BUNDLE_IDS.contains(&win.bundle_id.as_str()) {
+        return false;
+    }
+    if IGNORED_OWNER_NAMES.contains(&win.app_name.as_str()) {
+        return false;
+    }
+    if !include_minimized && win.is_minimized {
+        return false;
+    }
+    if !include_other_spaces && !win.is_on_current_space && !win.is_minimized {
+        return false;
+    }
+    if win.has_sls_info {
+        if win.parent_id != 0 {
+            return false;
+        }
+        let is_ordered = (win.sls_attrs & SLS_ATTR_ORDERED) != 0;
+        let is_standard_tag = (win.sls_tags & SLS_TAG_STANDARD_MASK) != 0;
+        let is_minimized_tag = (win.sls_tags & SLS_TAG_MINIMIZED) != 0;
+        if !is_ordered && !((win.is_minimized || is_minimized_tag || win.is_hidden) && is_standard_tag) {
+            return false;
+        }
+    }
+    if let Some(ref role) = win.ax_role {
+        if role != "AXWindow" {
+            return false;
+        }
+    }
+    if let Some(ref subrole) = win.ax_subrole {
+        if !matches!(subrole.as_str(), "AXStandardWindow" | "AXDialog") {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Default)]
+pub struct WindowStore {
+    windows: HashMap<WindowId, WindowInfo>,
+    seq_counter: u64,
+}
+
+impl WindowStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, id: WindowId) -> Option<&WindowInfo> {
+        self.windows.get(&id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    /// Reconciles newly discovered windows with stored MRU sequence numbers.
+    /// Returns the IDs of windows that were removed.
+    pub fn reconcile(
+        &mut self,
+        discovered: Vec<WindowInfo>,
+        own_pid: Pid,
+        cfg: &Config,
+    ) -> Vec<WindowId> {
+        let mut seen = HashSet::with_capacity(discovered.len());
+        let mut next = HashMap::with_capacity(discovered.len());
+
+        for mut win in discovered {
+            if !is_switchable_window(&win, own_pid, cfg.show_other_spaces, cfg.show_minimized) {
+                continue;
+            }
+            seen.insert(win.id);
+            if let Some(prev) = self.windows.get(&win.id) {
+                win.last_focused_seq = prev.last_focused_seq;
+                if win.title.is_empty() && !prev.title.is_empty() {
+                    win.title = prev.title.clone();
+                }
+            } else {
+                // Keep initial discovery order below explicitly focused items.
+                win.last_focused_seq = 0;
+            }
+            next.insert(win.id, win);
+        }
+
+        let removed: Vec<WindowId> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|id| !seen.contains(id))
+            .collect();
+
+        self.windows = next;
+        removed
+    }
+
+    pub fn record_focus(&mut self, wid: WindowId) {
+        self.seq_counter = self.seq_counter.saturating_add(1);
+        if let Some(win) = self.windows.get_mut(&wid) {
+            win.last_focused_seq = self.seq_counter;
+        }
+    }
+
+    pub fn record_app_activated(&mut self, pid: Pid, focused_wid: Option<WindowId>) {
+        if let Some(wid) = focused_wid {
+            if self.windows.contains_key(&wid) {
+                self.record_focus(wid);
+                return;
+            }
+        }
+        // Fallback: promote the most recently known window belonging to `pid`
+        let candidate = self
+            .windows
+            .values()
+            .filter(|w| w.pid == pid)
+            .max_by_key(|w| (w.last_focused_seq, w.is_on_current_space, w.id))
+            .map(|w| w.id);
+        if let Some(wid) = candidate {
+            self.record_focus(wid);
+        }
+    }
+
+    pub fn ordered_windows(&self) -> Vec<WindowInfo> {
+        let mut list: Vec<WindowInfo> = self.windows.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.last_focused_seq
+                .cmp(&a.last_focused_seq)
+                .then_with(|| b.is_on_current_space.cmp(&a.is_on_current_space))
+                .then_with(|| a.is_minimized.cmp(&b.is_minimized))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    pub fn ordered_ids(&self) -> Vec<WindowId> {
+        self.ordered_windows().into_iter().map(|w| w.id).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitcherAction {
+    None,
+    ShowOrUpdate {
+        items: Vec<WindowId>,
+        selected_index: usize,
+    },
+    Commit(WindowId),
+    Cancel,
+}
+
+#[derive(Debug, Default)]
+pub struct SwitcherSession {
+    pub active: bool,
+    pub items: Vec<WindowId>,
+    pub selected_index: usize,
+}
+
+impl SwitcherSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_trigger(&mut self, forward: bool, ordered: &[WindowId]) -> SwitcherAction {
+        if !self.active {
+            if ordered.is_empty() {
+                return SwitcherAction::None;
+            }
+            self.active = true;
+            self.items = ordered.to_vec();
+            self.selected_index = if self.items.len() > 1 {
+                if forward {
+                    1
+                } else {
+                    self.items.len() - 1
+                }
+            } else {
+                0
+            };
+        } else if !self.items.is_empty() {
+            let len = self.items.len();
+            self.selected_index = if forward {
+                (self.selected_index + 1) % len
+            } else {
+                (self.selected_index + len - 1) % len
+            };
+        } else {
+            self.active = false;
+            return SwitcherAction::Cancel;
+        }
+
+        SwitcherAction::ShowOrUpdate {
+            items: self.items.clone(),
+            selected_index: self.selected_index,
+        }
+    }
+
+    pub fn on_move(&mut self, delta: isize) -> SwitcherAction {
+        if !self.active || self.items.is_empty() {
+            return SwitcherAction::None;
+        }
+        let len = self.items.len() as isize;
+        let next = (self.selected_index as isize + delta).rem_euclid(len) as usize;
+        self.selected_index = next;
+        SwitcherAction::ShowOrUpdate {
+            items: self.items.clone(),
+            selected_index: self.selected_index,
+        }
+    }
+
+    pub fn on_select_index(&mut self, idx: usize) -> SwitcherAction {
+        if !self.active || idx >= self.items.len() {
+            return SwitcherAction::None;
+        }
+        self.selected_index = idx;
+        SwitcherAction::ShowOrUpdate {
+            items: self.items.clone(),
+            selected_index: self.selected_index,
+        }
+    }
+
+    pub fn on_modifier_release(&mut self) -> SwitcherAction {
+        if !self.active {
+            return SwitcherAction::None;
+        }
+        let selected = self.items.get(self.selected_index).copied();
+        self.active = false;
+        self.items.clear();
+        self.selected_index = 0;
+        match selected {
+            Some(wid) => SwitcherAction::Commit(wid),
+            None => SwitcherAction::Cancel,
+        }
+    }
+
+    pub fn on_cancel(&mut self) -> SwitcherAction {
+        if !self.active {
+            return SwitcherAction::None;
+        }
+        self.active = false;
+        self.items.clear();
+        self.selected_index = 0;
+        SwitcherAction::Cancel
+    }
+
+    pub fn on_windows_removed(&mut self, removed: &[WindowId]) -> SwitcherAction {
+        if !self.active || removed.is_empty() {
+            return SwitcherAction::None;
+        }
+        let removed_set: HashSet<WindowId> = removed.iter().copied().collect();
+        let prev_len = self.items.len();
+        let prev_selected = self.items.get(self.selected_index).copied();
+        self.items.retain(|id| !removed_set.contains(id));
+
+        if self.items.len() == prev_len {
+            return SwitcherAction::None;
+        }
+        if self.items.is_empty() {
+            self.active = false;
+            self.selected_index = 0;
+            return SwitcherAction::Cancel;
+        }
+
+        if let Some(prev_id) = prev_selected {
+            if let Some(pos) = self.items.iter().position(|&id| id == prev_id) {
+                self.selected_index = pos;
+            } else if self.selected_index >= self.items.len() {
+                self.selected_index = self.items.len() - 1;
+            }
+        } else if self.selected_index >= self.items.len() {
+            self.selected_index = self.items.len() - 1;
+        }
+
+        SwitcherAction::ShowOrUpdate {
+            items: self.items.clone(),
+            selected_index: self.selected_index,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_window(id: WindowId, pid: Pid) -> WindowInfo {
+        WindowInfo {
+            id,
+            pid,
+            app_name: "TestApp".to_string(),
+            bundle_id: "com.example.test".to_string(),
+            title: format!("Window {id}"),
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            space_ids: vec![1],
+            space_label: Some("D1".to_string()),
+            is_on_current_space: true,
+            is_minimized: false,
+            is_hidden: false,
+            layer: 0,
+            alpha: 1.0,
+            last_focused_seq: 0,
+            parent_id: 0,
+            sls_attrs: 0,
+            sls_tags: 0,
+            has_sls_info: false,
+            ax_role: None,
+            ax_subrole: None,
+        }
+    }
+
+    #[test]
+    fn filters_ghost_child_and_non_standard_ax_windows() {
+        let own_pid = 999;
+
+        // Safari-like ordered-out ghost popover (attrs=0, non-standard tags)
+        let mut safari_ghost = sample_window(1210, 16784);
+        safari_ghost.has_sls_info = true;
+        safari_ghost.sls_attrs = 0x0;
+        safari_ghost.sls_tags = 0x0000_0001_400c_0001;
+        assert!(!is_switchable_window(&safari_ghost, own_pid, true, true));
+
+        // Child window (sheet/popover/tooltip attached to a parent window)
+        let mut child = sample_window(55, 100);
+        child.has_sls_info = true;
+        child.parent_id = 1125;
+        child.sls_attrs = SLS_ATTR_ORDERED;
+        child.sls_tags = 0x0300_0001_0048_2001;
+        assert!(!is_switchable_window(&child, own_pid, true, true));
+
+        // Real minimized standard window (ordered out, minimized + standard tags)
+        let mut minimized = sample_window(66, 100);
+        minimized.has_sls_info = true;
+        minimized.sls_attrs = 0x0;
+        minimized.sls_tags = 0x0700_0001_0048_2001;
+        minimized.is_minimized = true;
+        assert!(is_switchable_window(&minimized, own_pid, true, true));
+
+        // Real hidden-app standard window (ordered out, hidden + standard tags)
+        let mut hidden_app = sample_window(77, 100);
+        hidden_app.has_sls_info = true;
+        hidden_app.sls_attrs = 0x0;
+        hidden_app.sls_tags = 0x0300_0001_0048_2001;
+        hidden_app.is_hidden = true;
+        assert!(is_switchable_window(&hidden_app, own_pid, true, true));
+
+        // AX subrole filtering: reject floating/popover, accept standard/dialog
+        let mut floating = sample_window(88, 100);
+        floating.ax_role = Some("AXWindow".to_string());
+        floating.ax_subrole = Some("AXFloatingWindow".to_string());
+        assert!(!is_switchable_window(&floating, own_pid, true, true));
+
+        let mut popover = sample_window(89, 100);
+        popover.ax_role = Some("AXWindow".to_string());
+        popover.ax_subrole = Some("AXPopover".to_string());
+        assert!(!is_switchable_window(&popover, own_pid, true, true));
+
+        let mut dialog = sample_window(90, 100);
+        dialog.ax_role = Some("AXWindow".to_string());
+        dialog.ax_subrole = Some("AXDialog".to_string());
+        assert!(is_switchable_window(&dialog, own_pid, true, true));
+
+        let mut standard = sample_window(91, 100);
+        standard.ax_role = Some("AXWindow".to_string());
+        standard.ax_subrole = Some("AXStandardWindow".to_string());
+        assert!(is_switchable_window(&standard, own_pid, true, true));
+
+        let mut non_window_role = sample_window(92, 100);
+        non_window_role.ax_role = Some("AXGroup".to_string());
+        assert!(!is_switchable_window(&non_window_role, own_pid, true, true));
+    }
+
+    #[test]
+    fn filters_unswitchable_windows() {
+        let own_pid = 999;
+        assert!(is_switchable_window(
+            &sample_window(1, 100),
+            own_pid,
+            true,
+            true
+        ));
+        assert!(!is_switchable_window(
+            &sample_window(2, own_pid),
+            own_pid,
+            true,
+            true
+        ));
+
+        let mut tiny = sample_window(3, 100);
+        tiny.bounds.width = 40.0;
+        assert!(!is_switchable_window(&tiny, own_pid, true, true));
+
+        let mut non_zero_layer = sample_window(4, 100);
+        non_zero_layer.layer = 25;
+        assert!(!is_switchable_window(&non_zero_layer, own_pid, true, true));
+
+        let mut dock = sample_window(5, 100);
+        dock.bundle_id = "com.apple.dock".to_string();
+        assert!(!is_switchable_window(&dock, own_pid, true, true));
+
+        let mut invisible = sample_window(6, 100);
+        invisible.alpha = 0.0;
+        assert!(!is_switchable_window(&invisible, own_pid, true, true));
+
+        let mut other_space = sample_window(7, 100);
+        other_space.is_on_current_space = false;
+        assert!(is_switchable_window(&other_space, own_pid, true, true));
+        assert!(!is_switchable_window(&other_space, own_pid, false, true));
+
+        let mut minimized = sample_window(8, 100);
+        minimized.is_minimized = true;
+        minimized.is_on_current_space = false;
+        assert!(is_switchable_window(&minimized, own_pid, false, true));
+        assert!(!is_switchable_window(&minimized, own_pid, true, false));
+    }
+
+    #[test]
+    fn store_preserves_mru_and_reports_removals() {
+        let cfg = Config::default();
+        let mut store = WindowStore::new();
+        let w1 = sample_window(10, 100);
+        let w2 = sample_window(20, 200);
+        let w3 = sample_window(30, 300);
+
+        assert!(store.reconcile(vec![w1.clone(), w2.clone(), w3], 999, &cfg).is_empty());
+        store.record_focus(20);
+        store.record_focus(10);
+        assert_eq!(store.ordered_ids(), vec![10, 20, 30]);
+
+        let removed = store.reconcile(vec![w1, w2], 999, &cfg);
+        assert_eq!(removed, vec![30]);
+        assert_eq!(store.ordered_ids(), vec![10, 20]);
+
+        // Reconciling should preserve focus order
+        store.record_app_activated(200, None);
+        assert_eq!(store.ordered_ids(), vec![20, 10]);
+    }
+
+    #[test]
+    fn session_handles_trigger_wrap_commit_cancel_and_removal() {
+        let mut s = SwitcherSession::new();
+        assert_eq!(s.on_trigger(true, &[]), SwitcherAction::None);
+
+        assert_eq!(
+            s.on_trigger(true, &[1, 2, 3]),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![1, 2, 3],
+                selected_index: 1,
+            }
+        );
+        assert_eq!(
+            s.on_trigger(true, &[1, 2, 3]),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![1, 2, 3],
+                selected_index: 2,
+            }
+        );
+        assert_eq!(
+            s.on_trigger(true, &[1, 2, 3]),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![1, 2, 3],
+                selected_index: 0,
+            }
+        );
+        assert_eq!(
+            s.on_trigger(false, &[1, 2, 3]),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![1, 2, 3],
+                selected_index: 2,
+            }
+        );
+        // Remove the selected window (3); selection clamps to index 1 (id 2).
+        assert_eq!(
+            s.on_windows_removed(&[3]),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![1, 2],
+                selected_index: 1,
+            }
+        );
+        assert_eq!(s.on_modifier_release(), SwitcherAction::Commit(2));
+        assert!(!s.active);
+
+        // Cancel flow
+        assert_eq!(
+            s.on_trigger(false, &[10, 20]),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![10, 20],
+                selected_index: 1,
+            }
+        );
+        assert_eq!(s.on_cancel(), SwitcherAction::Cancel);
+        assert!(!s.active);
+    }
+
+    #[test]
+    fn session_single_window_selects_zero() {
+        let mut s = SwitcherSession::new();
+        assert_eq!(
+            s.on_trigger(true, &[42]),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![42],
+                selected_index: 0,
+            }
+        );
+        assert_eq!(s.on_move(-1), SwitcherAction::ShowOrUpdate {
+            items: vec![42],
+            selected_index: 0,
+        });
+        assert_eq!(s.on_windows_removed(&[42]), SwitcherAction::Cancel);
+        assert!(!s.active);
+    }
+}
