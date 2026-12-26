@@ -470,6 +470,9 @@ impl DaemonState {
                     let removed = self.store.reconcile(discovered, self.own_pid, &self.cfg);
                     self.ax_cache.prune(&removed);
                     self.thumbs.prune(&removed);
+                    if !self.session.active {
+                        self.hud.sync_active_space();
+                    }
                 }
                 WorkspaceEvent::AppTerminated(_pid) => {
                     let discovered = discover_windows(&self.ax_cache, self.own_pid, &self.cfg);

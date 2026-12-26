@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::macos::capture::Thumbnail;
-use crate::state::{Rect, WindowId, WindowInfo};
+use crate::macos::windows::{query_space_topology, spaces_for_window};
+use crate::state::{Rect, SpaceId, WindowId, WindowInfo};
 use crate::ui::layout::{compute_hud_layout, CARD_FOOTER_HEIGHT, CARD_PADDING};
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
@@ -13,17 +14,29 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSString;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-pub struct HudController {
-    mtm: MainThreadMarker,
+/// Returns `true` if the HUD panel is present on at least one currently active Space
+/// (or if `current_spaces` is empty as a safe fallback to avoid recreation loops).
+pub fn panel_matches_active_space(
+    panel_spaces: &[SpaceId],
+    current_spaces: &HashSet<SpaceId>,
+) -> bool {
+    if current_spaces.is_empty() {
+        return true;
+    }
+    panel_spaces.iter().any(|sid| current_spaces.contains(sid))
+}
+
+struct PanelParts {
     panel: Retained<NSPanel>,
     blur_view: Retained<NSVisualEffectView>,
     cards_container: Retained<NSView>,
+    has_shown: bool,
 }
 
-impl HudController {
-    pub fn new(mtm: MainThreadMarker) -> Self {
+impl PanelParts {
+    fn new(mtm: MainThreadMarker) -> Self {
         let initial_rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 200.0));
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
 
@@ -38,21 +51,19 @@ impl HudController {
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(true);
-        // Above normal and fullscreen windows
-        panel.setLevel(101);
         panel.setHidesOnDeactivate(false);
+        // Must call `setFloatingPanel(true)` BEFORE `setLevel(101)`, because AppKit resets
+        // the window level back to NSFloatingWindowLevel (3) when toggling floating mode.
         panel.setFloatingPanel(true);
+        panel.setLevel(101);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
 
-        let blur_view = NSVisualEffectView::initWithFrame(
-            NSVisualEffectView::alloc(mtm),
-            initial_rect,
-        );
+        let blur_view =
+            NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), initial_rect);
         blur_view.setMaterial(NSVisualEffectMaterial::HUDWindow);
         blur_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         blur_view.setState(NSVisualEffectState::Active);
@@ -70,11 +81,24 @@ impl HudController {
         panel.setContentView(Some(&blur_view));
 
         Self {
-            mtm,
             panel,
             blur_view,
             cards_container,
+            has_shown: false,
         }
+    }
+}
+
+pub struct HudController {
+    mtm: MainThreadMarker,
+    parts: Option<PanelParts>,
+}
+
+impl HudController {
+    /// Creates the controller lazily without instantiating an `NSPanel` before `app.run()`,
+    /// avoiding early-login Space binding bugs where macOS anchors the panel to Desktop 1 only.
+    pub fn new(mtm: MainThreadMarker) -> Self {
+        Self { mtm, parts: None }
     }
 
     fn target_screen_rect(&self) -> Rect {
@@ -112,6 +136,45 @@ impl HudController {
         }
     }
 
+    fn ensure_panel_on_active_space(&mut self) -> &mut PanelParts {
+        let current_spaces = query_space_topology().current_spaces;
+        let needs_recreate = match self.parts {
+            None => true,
+            Some(ref p) if p.has_shown => {
+                let win_num = p.panel.windowNumber();
+                if win_num <= 0 {
+                    true
+                } else {
+                    let wid = win_num as u32;
+                    let panel_spaces = spaces_for_window(wid);
+                    if !panel_matches_active_space(&panel_spaces, &current_spaces) {
+                        log::info!(
+                            "HUD panel wid={wid} not in active spaces {:?} (had {:?}); recreating panel",
+                            current_spaces,
+                            panel_spaces
+                        );
+                        p.panel.orderOut(None);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            Some(_) => false,
+        };
+
+        if needs_recreate {
+            self.parts = Some(PanelParts::new(self.mtm));
+        }
+        self.parts.as_mut().expect("panel parts initialized")
+    }
+
+    /// Proactively ensures the HUD panel exists and covers the active Space
+    /// (called on `WorkspaceEvent::SpaceChanged` while the HUD is idle).
+    pub fn sync_active_space(&mut self) {
+        let _ = self.ensure_panel_on_active_space();
+    }
+
     pub fn show_or_update(
         &mut self,
         windows: &[WindowInfo],
@@ -132,22 +195,24 @@ impl HudController {
             cfg.thumbnail_width,
             cfg.thumbnail_height,
         );
+        let mtm = self.mtm;
+        let parts = self.ensure_panel_on_active_space();
 
         let panel_rect = CGRect::new(
             CGPoint::new(layout.panel_x, layout.panel_y),
             CGSize::new(layout.panel_width, layout.panel_height),
         );
-        self.panel.setFrame_display(panel_rect, false);
+        parts.panel.setFrame_display(panel_rect, true);
 
         let local_bounds = CGRect::new(
             CGPoint::new(0.0, 0.0),
             CGSize::new(layout.panel_width, layout.panel_height),
         );
-        self.blur_view.setFrame(local_bounds);
-        self.cards_container.setFrame(local_bounds);
+        parts.blur_view.setFrame(local_bounds);
+        parts.cards_container.setFrame(local_bounds);
 
         // Rebuild card subviews cleanly
-        let existing_subviews = self.cards_container.subviews();
+        let existing_subviews = parts.cards_container.subviews();
         for sv in existing_subviews.iter() {
             sv.removeFromSuperview();
         }
@@ -165,7 +230,7 @@ impl HudController {
                 CGPoint::new(card.x, card.y),
                 CGSize::new(card.width, card.height),
             );
-            let card_view = NSView::initWithFrame(NSView::alloc(self.mtm), card_frame);
+            let card_view = NSView::initWithFrame(NSView::alloc(mtm), card_frame);
             card_view.setWantsLayer(true);
             if let Some(layer) = card_view.layer() {
                 layer.setCornerRadius(10.0);
@@ -186,7 +251,7 @@ impl HudController {
                 CGPoint::new(CARD_PADDING, CARD_PADDING + CARD_FOOTER_HEIGHT),
                 CGSize::new(card.thumb_width, card.thumb_height),
             );
-            let thumb_view = NSImageView::initWithFrame(NSImageView::alloc(self.mtm), thumb_frame);
+            let thumb_view = NSImageView::initWithFrame(NSImageView::alloc(mtm), thumb_frame);
             thumb_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             thumb_view.setWantsLayer(true);
             if let Some(layer) = thumb_view.layer() {
@@ -218,7 +283,7 @@ impl HudController {
                 CGPoint::new(CARD_PADDING, footer_y),
                 CGSize::new(icon_size, icon_size),
             );
-            let icon_view = NSImageView::initWithFrame(NSImageView::alloc(self.mtm), icon_frame);
+            let icon_view = NSImageView::initWithFrame(NSImageView::alloc(mtm), icon_frame);
             icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
             if let Some(ref icon) = app_icon {
                 icon_view.setImage(Some(icon));
@@ -247,7 +312,7 @@ impl HudController {
                 format!("{} — {}", win.app_name, win.title)
             };
             let ns_title = NSString::from_str(&display_title);
-            let label = NSTextField::labelWithString(&ns_title, self.mtm);
+            let label = NSTextField::labelWithString(&ns_title, mtm);
             label.setFrame(title_frame);
             label.setTextColor(Some(&NSColor::whiteColor()));
             label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
@@ -259,7 +324,7 @@ impl HudController {
                     CGSize::new(30.0, 17.0),
                 );
                 let ns_badge = NSString::from_str(&badge);
-                let badge_label = NSTextField::labelWithString(&ns_badge, self.mtm);
+                let badge_label = NSTextField::labelWithString(&ns_badge, mtm);
                 badge_label.setFrame(badge_frame);
                 badge_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
                     0.85, 0.92, 1.0, 0.95,
@@ -268,14 +333,18 @@ impl HudController {
                 card_view.addSubview(&badge_label);
             }
 
-            self.cards_container.addSubview(&card_view);
+            parts.cards_container.addSubview(&card_view);
         }
 
-        self.panel.orderFrontRegardless();
+        parts.panel.orderFrontRegardless();
+        parts.has_shown = true;
     }
 
     pub fn show_toast(&mut self, message: &str) {
         let screen = self.target_screen_rect();
+        let mtm = self.mtm;
+        let parts = self.ensure_panel_on_active_space();
+
         let toast_w = (message.len() as f64 * 8.2 + 48.0).clamp(240.0, 560.0);
         let toast_h = 48.0;
         let panel_x = screen.x + (screen.width - toast_w) * 0.5;
@@ -285,19 +354,19 @@ impl HudController {
             CGPoint::new(panel_x, panel_y),
             CGSize::new(toast_w, toast_h),
         );
-        self.panel.setFrame_display(panel_rect, false);
+        parts.panel.setFrame_display(panel_rect, true);
 
         let local_bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(toast_w, toast_h));
-        self.blur_view.setFrame(local_bounds);
-        self.cards_container.setFrame(local_bounds);
+        parts.blur_view.setFrame(local_bounds);
+        parts.cards_container.setFrame(local_bounds);
 
-        let existing_subviews = self.cards_container.subviews();
+        let existing_subviews = parts.cards_container.subviews();
         for sv in existing_subviews.iter() {
             sv.removeFromSuperview();
         }
 
         let ns_msg = NSString::from_str(message);
-        let label = NSTextField::labelWithString(&ns_msg, self.mtm);
+        let label = NSTextField::labelWithString(&ns_msg, mtm);
         label.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
         label.setTextColor(Some(&NSColor::whiteColor()));
         label.sizeToFit();
@@ -310,12 +379,45 @@ impl HudController {
             label_size,
         );
         label.setFrame(label_frame);
-        self.cards_container.addSubview(&label);
+        parts.cards_container.addSubview(&label);
 
-        self.panel.orderFrontRegardless();
+        parts.panel.orderFrontRegardless();
+        parts.has_shown = true;
     }
 
     pub fn hide(&mut self) {
-        self.panel.orderOut(None);
+        if let Some(ref parts) = self.parts {
+            parts.panel.orderOut(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_stuck_on_space_1_does_not_match_active_space_5() {
+        let current: HashSet<SpaceId> = [5].into_iter().collect();
+        assert!(!panel_matches_active_space(&[1], &current));
+    }
+
+    #[test]
+    fn panel_joined_to_all_spaces_matches_active_space() {
+        let current: HashSet<SpaceId> = [5].into_iter().collect();
+        assert!(panel_matches_active_space(&[1, 4, 5, 6, 7, 8], &current));
+    }
+
+    #[test]
+    fn empty_panel_spaces_fails_when_current_space_known() {
+        let current: HashSet<SpaceId> = [5].into_iter().collect();
+        assert!(!panel_matches_active_space(&[], &current));
+    }
+
+    #[test]
+    fn empty_current_spaces_falls_back_to_true() {
+        let current: HashSet<SpaceId> = HashSet::new();
+        assert!(panel_matches_active_space(&[1], &current));
+        assert!(panel_matches_active_space(&[], &current));
     }
 }
