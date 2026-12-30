@@ -11,7 +11,7 @@ use crate::macos::ffi::{
 use crate::macos::permissions::has_screen_recording_permission;
 use crate::state::WindowId;
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::AnyThread;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -178,31 +178,39 @@ impl ThumbnailCache {
                 q.jobs.pop_front().expect("non-empty queue")
             };
 
-            let concurrency = self.concurrency.load(Ordering::Acquire);
-            let results = capture_batch(&job.wids, job.backend, job.target_w, job.target_h, concurrency);
+            autoreleasepool(|_| {
+                let concurrency = self.concurrency.load(Ordering::Acquire);
+                let results =
+                    capture_batch(&job.wids, job.backend, job.target_w, job.target_h, concurrency);
 
-            let mut any_updated = false;
-            if let Ok(mut g) = self.inner.lock() {
-                for wid in &job.wids {
-                    g.in_flight.remove(wid);
-                }
-                for (wid, outcome) in results {
-                    match outcome {
-                        Ok(thumb) => {
-                            log::debug!("Captured wid={wid} via {} ({}x{})", thumb.backend, thumb.width, thumb.height);
-                            g.items.insert(wid, thumb);
-                            any_updated = true;
+                let mut any_updated = false;
+                if let Ok(mut g) = self.inner.lock() {
+                    for wid in &job.wids {
+                        g.in_flight.remove(wid);
+                    }
+                    for (wid, outcome) in results {
+                        match outcome {
+                            Ok(thumb) => {
+                                log::debug!(
+                                    "Captured wid={wid} via {} ({}x{})",
+                                    thumb.backend,
+                                    thumb.width,
+                                    thumb.height
+                                );
+                                g.items.insert(wid, thumb);
+                                any_updated = true;
+                            }
+                            Err(err) => log::warn!("Capture failed for wid={wid}: {err}"),
                         }
-                        Err(err) => log::warn!("Capture failed for wid={wid}: {err}"),
+                    }
+                    if any_updated {
+                        self.generation.fetch_add(1, Ordering::AcqRel);
                     }
                 }
                 if any_updated {
-                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    (job.on_updated)();
                 }
-            }
-            if any_updated {
-                (job.on_updated)();
-            }
+            });
         }
     }
 }
@@ -500,7 +508,7 @@ fn capture_screencapturekit_batch(
                 let Some((wid, sc_win)) = queue.lock().ok().and_then(|mut g| g.pop()) else {
                     break;
                 };
-                let res = capture_single_sc_window(&sc_win.0, target_w, target_h);
+                let res = autoreleasepool(|_| capture_single_sc_window(&sc_win.0, target_w, target_h));
                 if let Ok(mut guard) = results.lock() {
                     guard.insert(wid, res);
                 }

@@ -20,6 +20,7 @@ use alttab_rs::state::{
     FocusQueryResult, Pid, SwitcherAction, SwitcherSession, WindowId, WindowInfo, WindowStore,
 };
 use alttab_rs::ui::hud::HudController;
+use objc2::rc::autoreleasepool;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use serde::Serialize;
@@ -354,7 +355,7 @@ unsafe extern "C" fn main_wake_perform(info: *mut c_void) {
         let data = &*(info as *const MainWakeData);
         data.scheduled.store(false, Ordering::Release);
         if let Ok(mut state) = data.state.try_borrow_mut() {
-            state.drain_events();
+            autoreleasepool(|_| state.drain_events());
         }
     }
 }
@@ -362,7 +363,7 @@ unsafe extern "C" fn main_wake_perform(info: *mut c_void) {
 unsafe extern "C" fn sighup_handler(ctx: *mut c_void) {
     if !ctx.is_null() {
         if let Ok(mut state) = (*(ctx as *const MainWakeData)).state.try_borrow_mut() {
-            state.reload_config();
+            autoreleasepool(|_| state.reload_config());
         }
     }
 }
@@ -371,7 +372,7 @@ unsafe extern "C" fn toast_hide_callback(ctx: *mut c_void) {
     let boxed = Box::from_raw(ctx as *mut ToastHideCtx);
     if let Ok(mut state) = (*boxed.data_ptr).state.try_borrow_mut() {
         if state.toast_gen == boxed.expected_gen && !state.session.active {
-            state.hud.hide();
+            autoreleasepool(|_| state.hud.hide());
         }
     }
 }
