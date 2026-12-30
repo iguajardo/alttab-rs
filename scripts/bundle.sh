@@ -56,11 +56,11 @@ echo "Linting Info.plist..."
 plutil -lint "${CONTENTS_DIR}/Info.plist"
 
 CERT_NAME="AltTabRS Local Dev"
-if security find-certificate -c "${CERT_NAME}" "${HOME}/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
+if security find-identity -v -p codesigning "${HOME}/Library/Keychains/login.keychain-db" 2>/dev/null | grep -Fq "\"${CERT_NAME}\""; then
     echo "Signing bundle with persistent local identity '${CERT_NAME}' (Hardened Runtime)..."
     codesign --force --deep --options runtime --sign "${CERT_NAME}" --identifier com.local.alttab-rs "${BUNDLE_DIR}"
 else
-    echo "Local identity '${CERT_NAME}' not found; falling back to ad-hoc signing..."
+    echo "Trusted identity '${CERT_NAME}' not found (run 'bash scripts/setup-cert.sh' once to preserve TCC permissions across rebuilds); falling back to ad-hoc signing..."
     codesign --force --deep --sign - --identifier com.local.alttab-rs "${BUNDLE_DIR}"
 fi
 

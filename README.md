@@ -11,6 +11,12 @@ Lightweight native macOS window switcher written in Rust using `objc2`, CoreGrap
 - Ghostty-style layered TOML config and lock-free live hot-reload.
 
 ## Build, Sign & Install
+Create the persistent local code-signing certificate once per Mac (preserves macOS Accessibility & Screen Recording permissions across rebuilds):
+```bash
+bash scripts/setup-cert.sh
+```
+
+Then build, sign, and install `AltTabRS.app`:
 ```bash
 bash scripts/bundle.sh
 ```
