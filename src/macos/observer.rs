@@ -8,7 +8,7 @@ use objc2_app_kit::{
     NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
     NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
 };
-use objc2_foundation::{NSNotification, NSNotificationName, NSObjectProtocol};
+use objc2_foundation::{NSNotification, NSObjectProtocol};
 use std::ptr::NonNull;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -35,81 +35,67 @@ pub struct WorkspaceObserver {
 
 fn extract_pid(notification: &NSNotification) -> Option<Pid> {
     let user_info = notification.userInfo()?;
-    let key = unsafe { NSWorkspaceApplicationKey };
-    let obj = user_info.objectForKey(key)?;
-    let app = obj.downcast_ref::<NSRunningApplication>()?;
-    Some(app.processIdentifier())
+    let obj = user_info.objectForKey(unsafe { NSWorkspaceApplicationKey })?;
+    Some(obj.downcast_ref::<NSRunningApplication>()?.processIdentifier())
 }
 
 impl WorkspaceObserver {
     pub fn register(tx: Sender<SystemEvent>, wake_main: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let ws = NSWorkspace::sharedWorkspace();
-        let center = ws.notificationCenter();
-        let mut tokens = Vec::with_capacity(6);
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let app_notifs = unsafe {
+            [
+                (
+                    NSWorkspaceDidActivateApplicationNotification,
+                    SystemEvent::AppActivated as fn(Pid) -> SystemEvent,
+                ),
+                (
+                    NSWorkspaceDidLaunchApplicationNotification,
+                    SystemEvent::AppLaunched,
+                ),
+                (
+                    NSWorkspaceDidTerminateApplicationNotification,
+                    SystemEvent::AppTerminated,
+                ),
+                (
+                    NSWorkspaceDidHideApplicationNotification,
+                    SystemEvent::AppHidden,
+                ),
+                (
+                    NSWorkspaceDidUnhideApplicationNotification,
+                    SystemEvent::AppUnhidden,
+                ),
+            ]
+        };
 
-        let mut add_app_observer =
-            |name: &'static NSNotificationName, map_event: fn(Pid) -> SystemEvent| {
-                let tx = tx.clone();
-                let wake = Arc::clone(&wake_main);
-                let block = RcBlock::new(move |notif: NonNull<NSNotification>| {
-                    let notif_ref = unsafe { notif.as_ref() };
-                    if let Some(pid) = extract_pid(notif_ref) {
-                        let _ = tx.send(map_event(pid));
-                        wake();
-                    }
-                });
-                let token = unsafe {
-                    center.addObserverForName_object_queue_usingBlock(
-                        Some(name),
-                        None,
-                        None,
-                        &block,
-                    )
-                };
-                tokens.push(token);
-            };
-
-        unsafe {
-            add_app_observer(
-                NSWorkspaceDidActivateApplicationNotification,
-                SystemEvent::AppActivated,
-            );
-            add_app_observer(
-                NSWorkspaceDidLaunchApplicationNotification,
-                SystemEvent::AppLaunched,
-            );
-            add_app_observer(
-                NSWorkspaceDidTerminateApplicationNotification,
-                SystemEvent::AppTerminated,
-            );
-            add_app_observer(
-                NSWorkspaceDidHideApplicationNotification,
-                SystemEvent::AppHidden,
-            );
-            add_app_observer(
-                NSWorkspaceDidUnhideApplicationNotification,
-                SystemEvent::AppUnhidden,
-            );
-        }
-
-        // Active Space changed
-        {
+        let mut tokens = Vec::with_capacity(app_notifs.len() + 1);
+        for (name, map_event) in app_notifs {
             let tx = tx.clone();
             let wake = Arc::clone(&wake_main);
-            let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
-                let _ = tx.send(SystemEvent::SpaceChanged);
-                wake();
+            let block = RcBlock::new(move |notif: NonNull<NSNotification>| {
+                if let Some(pid) = extract_pid(unsafe { notif.as_ref() }) {
+                    let _ = tx.send(map_event(pid));
+                    wake();
+                }
             });
             let token = unsafe {
-                center.addObserverForName_object_queue_usingBlock(
-                    Some(NSWorkspaceActiveSpaceDidChangeNotification),
-                    None,
-                    None,
-                    &block,
-                )
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
             };
             tokens.push(token);
         }
+
+        let space_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            let _ = tx.send(SystemEvent::SpaceChanged);
+            wake_main();
+        });
+        let space_token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                None,
+                None,
+                &space_block,
+            )
+        };
+        tokens.push(space_token);
 
         Self { _tokens: tokens }
     }

@@ -1,6 +1,6 @@
 use crate::macos::ffi::{
-    cf_string, cf_string_to_rust, kCFRunLoopCommonModes, AXObserverAddNotification,
-    AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef, AXObserverRemoveNotification,
+    cf_const, cf_equal, kCFRunLoopCommonModes, AXObserverAddNotification, AXObserverCreate,
+    AXObserverGetRunLoopSource, AXObserverRef, AXObserverRemoveNotification,
     AXUIElementCreateApplication, AXUIElementGetPid, AXUIElementRef,
     AXUIElementSetMessagingTimeout, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef,
     CFRunLoopRemoveSource, CFRunLoopRun, CFRunLoopSourceContext, CFRunLoopSourceCreate,
@@ -18,12 +18,20 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-const REQUIRED_NOTIFICATIONS: &[&str] = &["AXFocusedWindowChanged", "AXMainWindowChanged"];
-const OPTIONAL_NOTIFICATIONS: &[&str] = &[
-    "AXWindowCreated",
-    "AXWindowMiniaturized",
-    "AXWindowDeminiaturized",
-];
+const NOTIF_COUNT: usize = 5;
+const REQUIRED_MASK: u8 = (1 << 0) | (1 << 1);
+
+#[inline]
+fn notif_cf(idx: usize) -> CFStringRef {
+    match idx {
+        0 => cf_const!("AXFocusedWindowChanged"),
+        1 => cf_const!("AXMainWindowChanged"),
+        2 => cf_const!("AXWindowCreated"),
+        3 => cf_const!("AXWindowMiniaturized"),
+        4 => cf_const!("AXWindowDeminiaturized"),
+        _ => unreachable!(),
+    }
+}
 
 enum AxObserverCmd {
     SyncPids(HashSet<Pid>),
@@ -42,7 +50,7 @@ struct AttachedAppObserver {
     app_el: OwnedCF,
     observer: OwnedCF,
     source: OwnedCF,
-    notifications: Vec<OwnedCF>,
+    registered_mask: u8,
 }
 
 struct WorkerState {
@@ -56,10 +64,11 @@ struct WorkerState {
 
 impl WorkerState {
     fn attach_pid(&mut self, pid: Pid) {
-        if pid <= 0 || pid == self.own_pid || self.attached.contains_key(&pid) {
-            return;
-        }
-        if !is_accessibility_trusted() {
+        if pid <= 0
+            || pid == self.own_pid
+            || self.attached.contains_key(&pid)
+            || !is_accessibility_trusted()
+        {
             return;
         }
 
@@ -80,58 +89,36 @@ impl WorkerState {
             };
 
             let refcon = self.callback_ctx.as_ref() as *const CallbackContext as *mut c_void;
-            let mut registered = Vec::with_capacity(
-                REQUIRED_NOTIFICATIONS.len() + OPTIONAL_NOTIFICATIONS.len(),
-            );
+            let mut registered_mask: u8 = 0;
             let mut any_required = false;
 
-            for &name in REQUIRED_NOTIFICATIONS {
-                let notif = cf_string(name);
-                let add_err = AXObserverAddNotification(
-                    observer.as_ptr(),
-                    app_el.as_ptr(),
-                    notif.as_ptr(),
-                    refcon,
-                );
-                if add_err == K_AX_ERROR_SUCCESS
-                    || add_err == K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED
-                {
-                    any_required = true;
-                    if add_err == K_AX_ERROR_SUCCESS {
-                        registered.push(notif);
-                    }
+            for idx in 0..NOTIF_COUNT {
+                if idx == 2 && !any_required {
+                    log::debug!(
+                        "AXObserver could not register focus notifications for pid={pid}; will retry later"
+                    );
+                    return;
                 }
-            }
-
-            if !any_required {
-                log::debug!(
-                    "AXObserver could not register focus notifications for pid={pid}; will retry later"
-                );
-                return;
-            }
-
-            for &name in OPTIONAL_NOTIFICATIONS {
-                let notif = cf_string(name);
                 let add_err = AXObserverAddNotification(
                     observer.as_ptr(),
                     app_el.as_ptr(),
-                    notif.as_ptr(),
+                    notif_cf(idx),
                     refcon,
                 );
                 if add_err == K_AX_ERROR_SUCCESS {
-                    registered.push(notif);
+                    registered_mask |= 1 << idx;
+                }
+                if ((1u8 << idx) & REQUIRED_MASK) != 0
+                    && (add_err == K_AX_ERROR_SUCCESS
+                        || add_err == K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED)
+                {
+                    any_required = true;
                 }
             }
 
             let raw_source = AXObserverGetRunLoopSource(observer.as_ptr());
             let Some(source) = OwnedCF::retain(raw_source as CFTypeRef) else {
-                for notif in &registered {
-                    AXObserverRemoveNotification(
-                        observer.as_ptr(),
-                        app_el.as_ptr(),
-                        notif.as_ptr(),
-                    );
-                }
+                Self::remove_notifications(observer.as_ptr(), app_el.as_ptr(), registered_mask);
                 return;
             };
 
@@ -147,10 +134,22 @@ impl WorkerState {
                     app_el,
                     observer,
                     source,
-                    notifications: registered,
+                    registered_mask,
                 },
             );
             log::debug!("Attached AXObserver to pid={pid}");
+        }
+    }
+
+    unsafe fn remove_notifications(
+        observer: AXObserverRef,
+        app_el: AXUIElementRef,
+        registered_mask: u8,
+    ) {
+        for idx in 0..NOTIF_COUNT {
+            if (registered_mask & (1 << idx)) != 0 {
+                AXObserverRemoveNotification(observer, app_el, notif_cf(idx));
+            }
         }
     }
 
@@ -159,13 +158,11 @@ impl WorkerState {
             return;
         };
         unsafe {
-            for notif in &entry.notifications {
-                AXObserverRemoveNotification(
-                    entry.observer.as_ptr(),
-                    entry.app_el.as_ptr(),
-                    notif.as_ptr(),
-                );
-            }
+            Self::remove_notifications(
+                entry.observer.as_ptr(),
+                entry.app_el.as_ptr(),
+                entry.registered_mask,
+            );
             CFRunLoopRemoveSource(
                 self.runloop,
                 entry.source.as_ptr() as CFRunLoopSourceRef,
@@ -224,11 +221,9 @@ impl WorkerState {
 }
 
 unsafe extern "C" fn perform_commands_callback(info: *mut c_void) {
-    if info.is_null() {
-        return;
+    if !info.is_null() {
+        (*(info as *mut WorkerState)).process_pending_commands();
     }
-    let state = &mut *(info as *mut WorkerState);
-    state.process_pending_commands();
 }
 
 unsafe extern "C" fn ax_observer_callback(
@@ -249,25 +244,20 @@ unsafe extern "C" fn ax_observer_callback(
 
     let wid = PrivateApis::get().ax_ui_element_get_window.and_then(|get_win| {
         let mut id: u32 = 0;
-        if get_win(element, &mut id) == K_AX_ERROR_SUCCESS && id != 0 {
-            Some(id)
-        } else {
-            None
-        }
+        (get_win(element, &mut id) == K_AX_ERROR_SUCCESS && id != 0).then_some(id)
     });
 
-    let Some(notif_name) = cf_string_to_rust(notification) else {
+    // Zero-allocation CFEqual matching against cached static CFStringRefs.
+    let event = if cf_equal(notification, notif_cf(0)) {
+        SystemEvent::AxFocusChanged { pid, wid }
+    } else if cf_equal(notification, notif_cf(1)) {
+        SystemEvent::AxMainWindowChanged { pid, wid }
+    } else if cf_equal(notification, notif_cf(2)) {
+        SystemEvent::AxWindowCreated { pid, wid }
+    } else if cf_equal(notification, notif_cf(3)) || cf_equal(notification, notif_cf(4)) {
+        SystemEvent::AxWindowStateChanged { pid }
+    } else {
         return;
-    };
-
-    let event = match notif_name.as_str() {
-        "AXFocusedWindowChanged" => SystemEvent::AxFocusChanged { pid, wid },
-        "AXMainWindowChanged" => SystemEvent::AxMainWindowChanged { pid, wid },
-        "AXWindowCreated" => SystemEvent::AxWindowCreated { pid, wid },
-        "AXWindowMiniaturized" | "AXWindowDeminiaturized" => {
-            SystemEvent::AxWindowStateChanged { pid }
-        }
-        _ => return,
     };
 
     let _ = ctx.tx.send(event);
@@ -303,15 +293,14 @@ impl AxObserverManager {
                     return;
                 };
 
-                let state = Box::new(WorkerState {
+                let state_ptr = Box::into_raw(Box::new(WorkerState {
                     own_pid,
                     ax_timeout_secs,
                     runloop: rl,
                     cmds: cmds_worker,
                     callback_ctx: Box::new(CallbackContext { tx, wake_main }),
                     attached: HashMap::new(),
-                });
-                let state_ptr = Box::into_raw(state);
+                }));
 
                 let mut source_ctx = CFRunLoopSourceContext {
                     info: state_ptr as *mut c_void,
@@ -343,7 +332,6 @@ impl AxObserverManager {
 
                 CFRunLoopRun();
 
-                // Ensure all per-app observers and the wakeup source are removed before dropping state.
                 (*state_ptr).detach_all();
                 CFRunLoopRemoveSource(
                     rl,

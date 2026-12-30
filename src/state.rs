@@ -76,6 +76,10 @@ const IGNORED_OWNER_NAMES: &[&str] = &[
     "WindowManager",
 ];
 
+pub(crate) fn is_ignored_app(bundle_id: &str, app_name: &str) -> bool {
+    IGNORED_BUNDLE_IDS.contains(&bundle_id) || IGNORED_OWNER_NAMES.contains(&app_name)
+}
+
 pub fn is_switchable_window(
     win: &WindowInfo,
     own_pid: Pid,
@@ -94,10 +98,7 @@ pub fn is_switchable_window(
     if win.bounds.width < 50.0 || win.bounds.height < 50.0 {
         return false;
     }
-    if IGNORED_BUNDLE_IDS.contains(&win.bundle_id.as_str()) {
-        return false;
-    }
-    if IGNORED_OWNER_NAMES.contains(&win.app_name.as_str()) {
+    if is_ignored_app(&win.bundle_id, &win.app_name) {
         return false;
     }
     if !include_minimized && win.is_minimized {
@@ -171,14 +172,12 @@ impl WindowStore {
         own_pid: Pid,
         cfg: &Config,
     ) -> Vec<WindowId> {
-        let mut seen = HashSet::with_capacity(discovered.len());
         let mut next = HashMap::with_capacity(discovered.len());
 
         for mut win in discovered {
             if !is_switchable_window(&win, own_pid, cfg.show_other_spaces, cfg.show_minimized) {
                 continue;
             }
-            seen.insert(win.id);
             if let Some(prev) = self.windows.get(&win.id) {
                 win.last_focused_seq = prev.last_focused_seq;
                 if win.title.is_empty() && !prev.title.is_empty() {
@@ -196,7 +195,7 @@ impl WindowStore {
             .windows
             .keys()
             .copied()
-            .filter(|id| !seen.contains(id))
+            .filter(|id| !next.contains_key(id))
             .collect();
 
         self.windows = next;
@@ -263,11 +262,12 @@ impl WindowStore {
     ) -> Option<WindowId> {
         let resolve_candidate = |start_wid: WindowId| -> Option<WindowId> {
             let mut cur = start_wid;
-            let mut visited = HashSet::new();
-            for _ in 0..8 {
-                if cur == 0 || !visited.insert(cur) {
+            let mut visited = [0u32; 8];
+            for visited_len in 0..visited.len() {
+                if cur == 0 || visited[..visited_len].contains(&cur) {
                     break;
                 }
+                visited[visited_len] = cur;
                 if let Some(win) = self.windows.get(&cur) {
                     if win.pid == query.frontmost_pid && !win.is_minimized {
                         return Some(cur);
@@ -307,21 +307,25 @@ impl WindowStore {
             .map(|w| w.id)
     }
 
+    fn cmp_windows(a: &WindowInfo, b: &WindowInfo) -> std::cmp::Ordering {
+        b.last_focused_seq
+            .cmp(&a.last_focused_seq)
+            .then_with(|| b.is_on_current_space.cmp(&a.is_on_current_space))
+            .then_with(|| a.is_minimized.cmp(&b.is_minimized))
+            .then_with(|| a.z_order.cmp(&b.z_order))
+            .then_with(|| a.id.cmp(&b.id))
+    }
+
     pub fn ordered_windows(&self) -> Vec<WindowInfo> {
         let mut list: Vec<WindowInfo> = self.windows.values().cloned().collect();
-        list.sort_by(|a, b| {
-            b.last_focused_seq
-                .cmp(&a.last_focused_seq)
-                .then_with(|| b.is_on_current_space.cmp(&a.is_on_current_space))
-                .then_with(|| a.is_minimized.cmp(&b.is_minimized))
-                .then_with(|| a.z_order.cmp(&b.z_order))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        list.sort_by(Self::cmp_windows);
         list
     }
 
     pub fn ordered_ids(&self) -> Vec<WindowId> {
-        self.ordered_windows().into_iter().map(|w| w.id).collect()
+        let mut refs: Vec<&WindowInfo> = self.windows.values().collect();
+        refs.sort_by(|a, b| Self::cmp_windows(a, b));
+        refs.into_iter().map(|w| w.id).collect()
     }
 }
 
@@ -398,17 +402,6 @@ impl SwitcherSession {
         let len = self.items.len() as isize;
         let next = (self.selected_index as isize + delta).rem_euclid(len) as usize;
         self.selected_index = next;
-        SwitcherAction::ShowOrUpdate {
-            items: self.items.clone(),
-            selected_index: self.selected_index,
-        }
-    }
-
-    pub fn on_select_index(&mut self, idx: usize) -> SwitcherAction {
-        if !self.active || idx >= self.items.len() {
-            return SwitcherAction::None;
-        }
-        self.selected_index = idx;
         SwitcherAction::ShowOrUpdate {
             items: self.items.clone(),
             selected_index: self.selected_index,
@@ -885,5 +878,28 @@ mod tests {
         });
         assert_eq!(s.on_windows_removed(&[42]), SwitcherAction::Cancel);
         assert!(!s.active);
+    }
+
+    #[test]
+    fn ordered_ids_matches_ordered_windows_order() {
+        let cfg = Config::default();
+        let mut store = WindowStore::new();
+        let mut w1 = sample_window(10, 100);
+        w1.z_order = 3;
+        let mut w2 = sample_window(20, 200);
+        w2.is_on_current_space = false;
+        w2.z_order = 0;
+        let mut w3 = sample_window(30, 300);
+        w3.is_minimized = true;
+        w3.z_order = 1;
+        let mut w4 = sample_window(40, 400);
+        w4.z_order = 2;
+
+        store.reconcile(vec![w1, w2, w3, w4], 999, &cfg);
+        store.record_focus(20);
+
+        let expected: Vec<WindowId> = store.ordered_windows().into_iter().map(|w| w.id).collect();
+        assert_eq!(store.ordered_ids(), expected);
+        assert_eq!(expected, vec![20, 40, 10, 30]);
     }
 }

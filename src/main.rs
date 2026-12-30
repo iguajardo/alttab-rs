@@ -1,6 +1,13 @@
 use alttab_rs::config::Config;
 use alttab_rs::macos::ax_observer::AxObserverManager;
 use alttab_rs::macos::capture::{capture_batch, save_cg_image_as_png, ThumbnailCache};
+use alttab_rs::macos::ffi::{
+    dispatch_after_f, dispatch_main_queue, dispatch_resume, dispatch_set_context,
+    dispatch_source_create, dispatch_source_set_event_handler_f, dispatch_source_type_signal,
+    dispatch_time, kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopRef,
+    CFRunLoopRemoveSource, CFRunLoopSourceContext, CFRunLoopSourceCreate, CFRunLoopSourceRef,
+    CFRunLoopSourceSignal, CFRunLoopWakeUp, CFTypeRef, OwnedCF, DISPATCH_TIME_NOW,
+};
 use alttab_rs::macos::focus::focus_window;
 use alttab_rs::macos::hotkey::{spawn_hotkey_tap, AtomicHotkeyConfig, HotkeyCommand};
 use alttab_rs::macos::observer::{SystemEvent, WorkspaceObserver};
@@ -10,58 +17,27 @@ use alttab_rs::macos::windows::{
     AxWindowCache,
 };
 use alttab_rs::state::{
-    FocusQueryResult, Pid, SwitcherAction, SwitcherSession, WindowId, WindowStore,
+    FocusQueryResult, Pid, SwitcherAction, SwitcherSession, WindowId, WindowInfo, WindowStore,
 };
 use alttab_rs::ui::hud::HudController;
-use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use objc2_foundation::NSOperationQueue;
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const COMMIT_GUARD_WINDOW: Duration = Duration::from_millis(250);
-
-static SIGHUP_PENDING: AtomicBool = AtomicBool::new(false);
-static SIGHUP_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn handle_sighup(_sig: libc::c_int) {
-    SIGHUP_PENDING.store(true, Ordering::Release);
-    let fd = SIGHUP_WRITE_FD.load(Ordering::Acquire);
-    if fd >= 0 {
-        let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-}
-
-/// Creates a self-pipe `(read_fd, write_fd)` for zero-wakeup `SIGHUP` delivery:
-/// both ends are `FD_CLOEXEC`, `write_fd` is `O_NONBLOCK` (async-signal-safe),
-/// and `read_fd` blocks in the kernel until a signal arrives.
-fn create_sighup_pipe() -> Option<(i32, i32)> {
-    let mut fds = [0i32; 2];
-    unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return None;
-        }
-        for fd in fds {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-        let w_flags = libc::fcntl(fds[1], libc::F_GETFL);
-        if w_flags >= 0 {
-            let _ = libc::fcntl(fds[1], libc::F_SETFL, w_flags | libc::O_NONBLOCK);
-        }
-    }
-    Some((fds[0], fds[1]))
-}
+const LOG_FILE_PATH: &str = "/tmp/alttab-rs.log";
+const LOG_BACKUP_PATH: &str = "/tmp/alttab-rs.log.old";
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+const TOAST_DURATION_NS: i64 = 1_400_000_000;
 
 #[derive(Serialize)]
 struct CaptureItemResult {
@@ -77,6 +53,30 @@ struct CaptureItemResult {
     error: Option<String>,
 }
 
+impl CaptureItemResult {
+    fn from_win(
+        win: &WindowInfo,
+        backend: Option<&'static str>,
+        width: usize,
+        height: usize,
+        file: Option<String>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            window_id: win.id,
+            app_name: win.app_name.clone(),
+            title: win.title.clone(),
+            is_on_current_space: win.is_on_current_space,
+            succeeded: error.is_none(),
+            backend,
+            width,
+            height,
+            file,
+            error,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CaptureSummary {
     screen_recording_permission: bool,
@@ -88,8 +88,7 @@ struct CaptureSummary {
 
 fn print_usage() {
     eprintln!(
-        "Usage: alttab-rs [OPTIONS]\n\
-         \n\
+        "Usage: alttab-rs [OPTIONS]\n\n\
          Options:\n\
          \t--show-config              Show config search hierarchy, loaded files, and effective config\n\
          \t--check-permissions        Print TCC & private SkyLight symbol status as JSON\n\
@@ -101,51 +100,83 @@ fn print_usage() {
     );
 }
 
-fn dispatch_to_main(f: impl Fn() + Send + Sync + 'static) {
-    let f = Arc::new(f);
-    let block = RcBlock::new(move || {
-        f();
-    });
-    let main_queue = NSOperationQueue::mainQueue();
-    unsafe {
-        main_queue.addOperationWithBlock(&block);
+/// Formats current UTC time as `YYYY-MM-DDTHH:MM:SSZ` via `libc::gmtime_r` (zero crates).
+fn utc_timestamp() -> [u8; 20] {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let now = unsafe { libc::time(ptr::null_mut()) };
+    unsafe { libc::gmtime_r(&now, &mut tm) };
+    let mut buf = [0u8; 20];
+    let _ = write!(
+        &mut buf[..],
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    );
+    buf
+}
+
+/// Single-destination bounded log writer for daemon mode (512 KB cap + 1 `.old` backup).
+struct RotatingFileWriter {
+    file: Option<std::fs::File>,
+    written: u64,
+}
+
+impl RotatingFileWriter {
+    fn open() -> Option<Self> {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(LOG_FILE_PATH).ok()?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Some(Self { file: Some(file), written })
+    }
+
+    fn rotate_if_needed(&mut self) {
+        if self.written < MAX_LOG_BYTES {
+            return;
+        }
+        self.file = None;
+        let _ = std::fs::rename(LOG_FILE_PATH, LOG_BACKUP_PATH);
+        self.file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(LOG_FILE_PATH).ok();
+        self.written = 0;
     }
 }
 
-fn init_logger(write_to_file: bool) {
-    struct TeeWriter {
-        file: Option<std::fs::File>,
-    }
-    impl std::io::Write for TeeWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let _ = std::io::stderr().write_all(buf);
-            if let Some(ref mut f) = self.file {
-                let _ = f.write_all(buf);
+impl Write for RotatingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.rotate_if_needed();
+        if let Some(ref mut f) = self.file {
+            if f.write_all(buf).is_ok() {
+                self.written += buf.len() as u64;
+                return Ok(buf.len());
             }
-            Ok(buf.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            let _ = std::io::stderr().flush();
-            if let Some(ref mut f) = self.file {
-                let _ = f.flush();
-            }
-            Ok(())
-        }
+        let _ = std::io::stderr().write_all(buf);
+        Ok(buf.len())
     }
 
-    let file = if write_to_file {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/alttab-rs.log")
-            .ok()
-    } else {
-        None
-    };
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(ref mut f) = self.file {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
 
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .target(env_logger::Target::Pipe(Box::new(TeeWriter { file })))
-        .init();
+fn init_logger(is_daemon: bool) {
+    let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    builder.format(|buf, record| {
+        let ts = utc_timestamp();
+        let ts_str = std::str::from_utf8(&ts).unwrap_or("0000-00-00T00:00:00Z");
+        writeln!(buf, "[{ts_str} {:<5} {}] {}", record.level(), record.target(), record.args())
+    });
+    if is_daemon {
+        if let Some(writer) = RotatingFileWriter::open() {
+            builder.target(env_logger::Target::Pipe(Box::new(writer)));
+        }
+    }
+    builder.init();
 }
 
 fn main() {
@@ -153,177 +184,44 @@ fn main() {
     let is_daemon = !args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--help"
-                | "-h"
-                | "--show-config"
-                | "--check-permissions"
-                | "--list-windows"
-                | "--capture-test"
-                | "--focus"
-                | "--hud-preview"
+            "--help" | "-h" | "--show-config" | "--check-permissions" | "--list-windows"
+                | "--capture-test" | "--focus" | "--hud-preview"
         )
     });
     init_logger(is_daemon);
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return print_usage();
+    }
 
     let report = Config::load_with_report();
     let cfg = report.config.clone();
     let own_pid = std::process::id() as i32;
 
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_usage();
-        return;
-    }
-
     if args.iter().any(|a| a == "--show-config") {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
-        return;
-    }
-
-    if args.iter().any(|a| a == "--check-permissions") {
-        let status = check_permissions(false);
-        println!("{}", serde_json::to_string_pretty(&status).unwrap());
-        return;
-    }
-
-    if args.iter().any(|a| a == "--list-windows") {
-        let json = args.iter().any(|a| a == "--json");
-        let ax_cache = AxWindowCache::new();
-        let windows = discover_windows(&ax_cache, own_pid, &cfg);
-        if json {
+    } else if args.iter().any(|a| a == "--check-permissions") {
+        println!("{}", serde_json::to_string_pretty(&check_permissions(false)).unwrap());
+    } else if args.iter().any(|a| a == "--list-windows") {
+        let windows = discover_windows(&AxWindowCache::new(), own_pid, &cfg);
+        if args.iter().any(|a| a == "--json") {
             println!("{}", serde_json::to_string_pretty(&windows).unwrap());
         } else {
             for w in &windows {
-                let space = w.space_label.as_deref().unwrap_or("?");
-                let status = if w.is_minimized {
-                    "min"
-                } else if w.is_on_current_space {
-                    "cur"
-                } else {
-                    "other"
-                };
+                let status = if w.is_minimized { "min" } else if w.is_on_current_space { "cur" } else { "other" };
                 println!(
                     "wid={:<6} pid={:<6} [{}|{}] {} — {}",
-                    w.id, w.pid, space, status, w.app_name, w.title
+                    w.id, w.pid, w.space_label.as_deref().unwrap_or("?"), status, w.app_name, w.title
                 );
             }
             println!("Total: {} windows", windows.len());
         }
-        return;
-    }
-
-    if let Some(pos) = args.iter().position(|a| a == "--capture-test") {
-        let out_dir = args
-            .get(pos + 1)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("captures"));
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            eprintln!("Failed to create output dir {}: {e}", out_dir.display());
-            std::process::exit(1);
-        }
-
-        let perms = check_permissions(false);
-        let ax_cache = AxWindowCache::new();
-        let mut windows = discover_windows(&ax_cache, own_pid, &cfg);
-        windows.truncate(8);
-
-        let started = Instant::now();
-        let mut results = Vec::new();
-        let mut succeeded = 0usize;
-
-        let wids: Vec<u32> = windows.iter().map(|w| w.id).collect();
-        let mut batch = capture_batch(
-            &wids,
-            cfg.capture_backend,
-            cfg.thumbnail_width as usize,
-            cfg.thumbnail_height as usize,
-            cfg.capture_concurrency,
-        );
-
-        for win in &windows {
-            match batch.remove(&win.id) {
-                Some(Ok(thumb)) => {
-                    let file_path = out_dir.join(format!("win_{}_{}.png", win.id, thumb.backend));
-                    match save_cg_image_as_png(&thumb.cg_image, &file_path) {
-                        Ok((w, h)) => {
-                            succeeded += 1;
-                            results.push(CaptureItemResult {
-                                window_id: win.id,
-                                app_name: win.app_name.clone(),
-                                title: win.title.clone(),
-                                is_on_current_space: win.is_on_current_space,
-                                succeeded: true,
-                                backend: Some(thumb.backend),
-                                width: w,
-                                height: h,
-                                file: Some(file_path.display().to_string()),
-                                error: None,
-                            });
-                        }
-                        Err(err) => {
-                            results.push(CaptureItemResult {
-                                window_id: win.id,
-                                app_name: win.app_name.clone(),
-                                title: win.title.clone(),
-                                is_on_current_space: win.is_on_current_space,
-                                succeeded: false,
-                                backend: Some(thumb.backend),
-                                width: thumb.width,
-                                height: thumb.height,
-                                file: None,
-                                error: Some(err),
-                            });
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    results.push(CaptureItemResult {
-                        window_id: win.id,
-                        app_name: win.app_name.clone(),
-                        title: win.title.clone(),
-                        is_on_current_space: win.is_on_current_space,
-                        succeeded: false,
-                        backend: None,
-                        width: 0,
-                        height: 0,
-                        file: None,
-                        error: Some(err),
-                    });
-                }
-                None => {
-                    results.push(CaptureItemResult {
-                        window_id: win.id,
-                        app_name: win.app_name.clone(),
-                        title: win.title.clone(),
-                        is_on_current_space: win.is_on_current_space,
-                        succeeded: false,
-                        backend: None,
-                        width: 0,
-                        height: 0,
-                        file: None,
-                        error: Some("no capture result returned".to_string()),
-                    });
-                }
-            }
-        }
-
-        let summary = CaptureSummary {
-            screen_recording_permission: perms.screen_recording,
-            attempted: windows.len(),
-            succeeded,
-            elapsed_ms: started.elapsed().as_millis(),
-            results,
-        };
-        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-        return;
-    }
-
-    if let Some(pos) = args.iter().position(|a| a == "--focus") {
-        let Some(wid_str) = args.get(pos + 1) else {
-            eprintln!("Missing <window_id>");
-            std::process::exit(1);
-        };
-        let Ok(wid) = wid_str.parse::<u32>() else {
-            eprintln!("Invalid <window_id>: {wid_str}");
+    } else if let Some(pos) = args.iter().position(|a| a == "--capture-test") {
+        let out_dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("captures"));
+        run_capture_test(&cfg, own_pid, &out_dir);
+    } else if let Some(pos) = args.iter().position(|a| a == "--focus") {
+        let Some(wid) = args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()) else {
+            eprintln!("Missing or invalid <window_id>");
             std::process::exit(1);
         };
         let ax_cache = AxWindowCache::new();
@@ -339,19 +237,61 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        return;
-    }
-
-    if let Some(pos) = args.iter().position(|a| a == "--hud-preview") {
-        let secs = args
-            .get(pos + 1)
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(2);
+    } else if let Some(pos) = args.iter().position(|a| a == "--hud-preview") {
+        let secs = args.get(pos + 1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(2);
         run_hud_preview(cfg, own_pid, secs);
-        return;
+    } else {
+        run_daemon(cfg, own_pid);
+    }
+}
+
+fn run_capture_test(cfg: &Config, own_pid: i32, out_dir: &PathBuf) {
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        eprintln!("Failed to create output dir {}: {e}", out_dir.display());
+        std::process::exit(1);
     }
 
-    run_daemon(cfg, own_pid);
+    let perms = check_permissions(false);
+    let mut windows = discover_windows(&AxWindowCache::new(), own_pid, cfg);
+    windows.truncate(8);
+
+    let started = Instant::now();
+    let wids: Vec<u32> = windows.iter().map(|w| w.id).collect();
+    let mut batch = capture_batch(
+        &wids,
+        cfg.capture_backend,
+        cfg.thumbnail_width as usize,
+        cfg.thumbnail_height as usize,
+        cfg.capture_concurrency,
+    );
+
+    let mut succeeded = 0usize;
+    let results: Vec<_> = windows
+        .iter()
+        .map(|win| match batch.remove(&win.id) {
+            Some(Ok(thumb)) => {
+                let file_path = out_dir.join(format!("win_{}_{}.png", win.id, thumb.backend));
+                match save_cg_image_as_png(&thumb.cg_image, &file_path) {
+                    Ok((w, h)) => {
+                        succeeded += 1;
+                        CaptureItemResult::from_win(win, Some(thumb.backend), w, h, Some(file_path.display().to_string()), None)
+                    }
+                    Err(err) => CaptureItemResult::from_win(win, Some(thumb.backend), thumb.width, thumb.height, None, Some(err)),
+                }
+            }
+            Some(Err(err)) => CaptureItemResult::from_win(win, None, 0, 0, None, Some(err)),
+            None => CaptureItemResult::from_win(win, None, 0, 0, None, Some("no capture result returned".to_string())),
+        })
+        .collect();
+
+    let summary = CaptureSummary {
+        screen_recording_permission: perms.screen_recording,
+        attempted: windows.len(),
+        succeeded,
+        elapsed_ms: started.elapsed().as_millis(),
+        results,
+    };
+    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
 }
 
 fn run_hud_preview(cfg: Config, own_pid: i32, secs: u64) {
@@ -359,26 +299,22 @@ fn run_hud_preview(cfg: Config, own_pid: i32, secs: u64) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-    let ax_cache = AxWindowCache::new();
-    let windows = discover_windows(&ax_cache, own_pid, &cfg);
+    let windows = discover_windows(&AxWindowCache::new(), own_pid, &cfg);
     let wids: Vec<u32> = windows.iter().take(10).map(|w| w.id).collect();
-    let batch = capture_batch(
+    let thumbs: HashMap<_, _> = capture_batch(
         &wids,
         cfg.capture_backend,
         cfg.thumbnail_width as usize,
         cfg.thumbnail_height as usize,
         cfg.capture_concurrency,
-    );
-    let mut thumbs = std::collections::HashMap::new();
-    for (wid, res) in batch {
-        if let Ok(t) = res {
-            thumbs.insert(wid, t);
-        }
-    }
+    )
+    .into_iter()
+    .filter_map(|(wid, res)| res.ok().map(|t| (wid, t)))
+    .collect();
 
     let mut hud = HudController::new(mtm);
-    let selected = if windows.len() > 1 { 1 } else { 0 };
-    hud.show_or_update(&windows, selected, &thumbs, &cfg);
+    let win_refs: Vec<&WindowInfo> = windows.iter().collect();
+    hud.show_or_update(&win_refs, usize::from(win_refs.len() > 1), &thumbs, 1, &cfg);
 
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
@@ -393,12 +329,7 @@ fn run_hud_preview(cfg: Config, own_pid: i32, secs: u64) {
         }
     }
     hud.hide();
-    println!(
-        "HUD preview completed ({} windows, {} thumbnails, {}s)",
-        windows.len(),
-        thumbs.len(),
-        secs
-    );
+    println!("HUD preview completed ({} windows, {} thumbnails, {}s)", windows.len(), thumbs.len(), secs);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -406,6 +337,43 @@ struct PendingCommit {
     wid: WindowId,
     pid: Pid,
     at: Instant,
+}
+
+struct MainWakeData {
+    state: RefCell<DaemonState>,
+    scheduled: Arc<AtomicBool>,
+}
+
+struct ToastHideCtx {
+    data_ptr: *const MainWakeData,
+    expected_gen: u64,
+}
+
+unsafe extern "C" fn main_wake_perform(info: *mut c_void) {
+    if !info.is_null() {
+        let data = &*(info as *const MainWakeData);
+        data.scheduled.store(false, Ordering::Release);
+        if let Ok(mut state) = data.state.try_borrow_mut() {
+            state.drain_events();
+        }
+    }
+}
+
+unsafe extern "C" fn sighup_handler(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        if let Ok(mut state) = (*(ctx as *const MainWakeData)).state.try_borrow_mut() {
+            state.reload_config();
+        }
+    }
+}
+
+unsafe extern "C" fn toast_hide_callback(ctx: *mut c_void) {
+    let boxed = Box::from_raw(ctx as *mut ToastHideCtx);
+    if let Ok(mut state) = (*boxed.data_ptr).state.try_borrow_mut() {
+        if state.toast_gen == boxed.expected_gen && !state.session.active {
+            state.hud.hide();
+        }
+    }
 }
 
 struct DaemonState {
@@ -421,21 +389,25 @@ struct DaemonState {
     pending_commit: Option<PendingCommit>,
     hud_active_flag: Arc<AtomicBool>,
     thumbs_dirty_flag: Arc<AtomicBool>,
-    toast_gen: Arc<AtomicU64>,
-    toast_hide_gen: Arc<AtomicU64>,
+    toast_gen: u64,
+    wake_data_ptr: *const MainWakeData,
     wake_fn: Arc<dyn Fn() + Send + Sync>,
     hotkey_rx: mpsc::Receiver<HotkeyCommand>,
     system_rx: mpsc::Receiver<SystemEvent>,
 }
 
 impl DaemonState {
+    fn hide_hud(&mut self) {
+        self.hud_active_flag.store(false, Ordering::Release);
+        self.hud.hide();
+    }
+
     fn refresh_windows(&mut self) -> (Vec<WindowId>, HashMap<WindowId, WindowId>) {
         let snapshot = discover_windows_snapshot(&self.ax_cache, self.own_pid, &self.cfg);
-        let removed = self
-            .store
-            .reconcile(snapshot.windows, self.own_pid, &self.cfg);
+        let removed = self.store.reconcile(snapshot.windows, self.own_pid, &self.cfg);
         self.ax_cache.prune(&removed);
         self.thumbs.prune(&removed);
+        self.hud.prune_icons(&snapshot.regular_pids);
         if let Some(ref ax_obs) = self.ax_observers {
             ax_obs.sync_pids(&snapshot.regular_pids);
         }
@@ -443,14 +415,8 @@ impl DaemonState {
     }
 
     fn should_suppress_for_commit(&mut self, pid: Pid, resolved_wid: Option<WindowId>) -> bool {
-        let Some(pc) = self.pending_commit else {
-            return false;
-        };
-        if pc.at.elapsed() >= COMMIT_GUARD_WINDOW || pid != pc.pid {
-            self.pending_commit = None;
-            return false;
-        }
-        if resolved_wid == Some(pc.wid) {
+        let Some(pc) = self.pending_commit else { return false };
+        if pc.at.elapsed() >= COMMIT_GUARD_WINDOW || pid != pc.pid || resolved_wid == Some(pc.wid) {
             self.pending_commit = None;
             return false;
         }
@@ -471,18 +437,11 @@ impl DaemonState {
         }
 
         let query = if is_accessibility_trusted() {
-            self.ax_cache
-                .query_app_focus(front_pid, self.cfg.ax_timeout_secs, |wid| {
-                    self.store
-                        .get(wid)
-                        .is_some_and(|w| w.pid == front_pid && !w.is_minimized)
-                })
+            self.ax_cache.query_app_focus(front_pid, self.cfg.ax_timeout_secs, |wid| {
+                self.store.get(wid).is_some_and(|w| w.pid == front_pid && !w.is_minimized)
+            })
         } else {
-            FocusQueryResult {
-                frontmost_pid: front_pid,
-                ax_focused_wid: None,
-                ax_main_wid: None,
-            }
+            FocusQueryResult { frontmost_pid: front_pid, ax_focused_wid: None, ax_main_wid: None }
         };
 
         // Lazily enrich parent_map when AX reports a filtered child dialog/sheet not already mapped.
@@ -495,9 +454,7 @@ impl DaemonState {
             enriched_parents = parent_map.clone();
             let mut cur = missing_wid;
             for _ in 0..4 {
-                let Some(parent) = query_parent_window_id(cur) else {
-                    break;
-                };
+                let Some(parent) = query_parent_window_id(cur) else { break };
                 enriched_parents.insert(cur, parent);
                 if self.store.contains(parent) || enriched_parents.contains_key(&parent) {
                     break;
@@ -509,14 +466,10 @@ impl DaemonState {
             parent_map
         };
 
-        let resolved = self
-            .store
-            .resolve_focused_window(&query, effective_parents);
-
+        let resolved = self.store.resolve_focused_window(&query, effective_parents);
         if apply_commit_guard && self.should_suppress_for_commit(front_pid, resolved) {
             return self.store.active_window_id();
         }
-
         self.store.sync_focused_window(resolved);
         resolved
     }
@@ -532,31 +485,31 @@ impl DaemonState {
     }
 
     fn show_toast_briefly(&mut self, msg: &str) {
-        let gen = self.toast_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.toast_gen = self.toast_gen.wrapping_add(1);
         self.hud.show_toast(msg);
-        let toast_gen = Arc::clone(&self.toast_gen);
-        let toast_hide_gen = Arc::clone(&self.toast_hide_gen);
-        let hud_active = Arc::clone(&self.hud_active_flag);
-        let wake_cb = Arc::clone(&self.wake_fn);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1400));
-            if toast_gen.load(Ordering::Acquire) == gen && !hud_active.load(Ordering::Acquire) {
-                toast_hide_gen.store(gen, Ordering::Release);
-                wake_cb();
-            }
-        });
+        if self.wake_data_ptr.is_null() {
+            return;
+        }
+        let ctx = Box::into_raw(Box::new(ToastHideCtx {
+            data_ptr: self.wake_data_ptr,
+            expected_gen: self.toast_gen,
+        }));
+        unsafe {
+            dispatch_after_f(
+                dispatch_time(DISPATCH_TIME_NOW, TOAST_DURATION_NS),
+                dispatch_main_queue(),
+                ctx as *mut c_void,
+                toast_hide_callback,
+            );
+        }
     }
 
     fn reload_config(&mut self) {
-        // Cancel any open switcher session so changing hold_modifier mid-hold never gets stuck.
         if self.session.active {
             self.session.on_cancel();
-            self.hud_active_flag.store(false, Ordering::Release);
-            self.hud.hide();
+            self.hide_hud();
         }
-
-        let paths = Config::search_paths();
-        match Config::load_from_paths(&paths) {
+        match Config::load_from_paths(&Config::search_paths()) {
             Ok(report) => {
                 self.cfg = report.config;
                 self.hotkey_cfg.update(&self.cfg);
@@ -573,35 +526,30 @@ impl DaemonState {
                 } else {
                     log::info!(
                         "Reloaded config from {:?} (shortcut: {shortcut}, backend: {:?})",
-                        report.loaded_paths,
-                        self.cfg.capture_backend
+                        report.loaded_paths, self.cfg.capture_backend
                     );
                 }
                 self.show_toast_briefly(&format!("Config reloaded — {shortcut}"));
             }
             Err(errors) => {
-                log::warn!(
-                    "Config reload failed; keeping previous config: {}",
-                    errors.join("; ")
-                );
+                log::warn!("Config reload failed; keeping previous config: {}", errors.join("; "));
                 self.show_toast_briefly("Config reload failed — check /tmp/alttab-rs.log");
             }
         }
     }
 
     fn drain_events(&mut self) {
-        if SIGHUP_PENDING.swap(false, Ordering::AcqRel) {
-            self.reload_config();
-        }
-
-        let mut needs_refresh = false;
-        let mut needs_focus_sync = false;
-        let mut space_changed = false;
-        let mut app_terminated = false;
+        let (mut needs_refresh, mut needs_focus_sync, mut space_changed, mut app_terminated) =
+            (false, false, false, false);
         let mut fast_focus_candidate: Option<(Pid, WindowId)> = None;
 
         while let Ok(ev) = self.system_rx.try_recv() {
             match ev {
+                SystemEvent::AppLaunched(pid) => {
+                    if let Some(ref ax_obs) = self.ax_observers {
+                        ax_obs.attach_pid(pid);
+                    }
+                }
                 SystemEvent::AppActivated(pid) => {
                     if let Some(ref ax_obs) = self.ax_observers {
                         ax_obs.attach_pid(pid);
@@ -609,11 +557,6 @@ impl DaemonState {
                     needs_refresh = true;
                     needs_focus_sync = true;
                     fast_focus_candidate = None;
-                }
-                SystemEvent::AppLaunched(pid) => {
-                    if let Some(ref ax_obs) = self.ax_observers {
-                        ax_obs.attach_pid(pid);
-                    }
                 }
                 SystemEvent::AppTerminated(pid) => {
                     if let Some(ref ax_obs) = self.ax_observers {
@@ -624,6 +567,12 @@ impl DaemonState {
                     app_terminated = true;
                     fast_focus_candidate = None;
                 }
+                SystemEvent::SpaceChanged => {
+                    needs_refresh = true;
+                    needs_focus_sync = true;
+                    space_changed = true;
+                    fast_focus_candidate = None;
+                }
                 SystemEvent::AppHidden(_)
                 | SystemEvent::AppUnhidden(_)
                 | SystemEvent::AxWindowCreated { .. }
@@ -632,20 +581,10 @@ impl DaemonState {
                     needs_focus_sync = true;
                     fast_focus_candidate = None;
                 }
-                SystemEvent::SpaceChanged => {
-                    needs_refresh = true;
-                    needs_focus_sync = true;
-                    space_changed = true;
-                    fast_focus_candidate = None;
-                }
-                SystemEvent::AxFocusChanged { pid, wid }
-                | SystemEvent::AxMainWindowChanged { pid, wid } => {
+                SystemEvent::AxFocusChanged { pid, wid } | SystemEvent::AxMainWindowChanged { pid, wid } => {
                     if let Some(w) = wid {
-                        let is_known_visible = self
-                            .store
-                            .get(w)
-                            .is_some_and(|info| info.pid == pid && !info.is_minimized);
-                        if is_known_visible {
+                        let known = self.store.get(w).is_some_and(|i| i.pid == pid && !i.is_minimized);
+                        if known {
                             if !needs_refresh {
                                 fast_focus_candidate = Some((pid, w));
                             }
@@ -664,15 +603,10 @@ impl DaemonState {
         if needs_refresh {
             let (removed, parent_map) = self.refresh_windows();
             if app_terminated && self.session.active {
-                if let SwitcherAction::ShowOrUpdate {
-                    items,
-                    selected_index,
-                } = self.session.on_windows_removed(&removed)
-                {
+                if let SwitcherAction::ShowOrUpdate { items, selected_index } = self.session.on_windows_removed(&removed) {
                     self.render_hud(&items, selected_index);
                 } else if !self.session.active {
-                    self.hud_active_flag.store(false, Ordering::Release);
-                    self.hud.hide();
+                    self.hide_hud();
                 }
             }
             if space_changed && !self.session.active {
@@ -692,23 +626,21 @@ impl DaemonState {
                 self.refresh_thumbnail_bg(wid);
             }
         } else if needs_focus_sync && !self.session.active {
-            let empty_parents = HashMap::new();
-            if let Some(wid) = self.sync_live_focus(&empty_parents, true) {
+            if let Some(wid) = self.sync_live_focus(&HashMap::new(), true) {
                 self.refresh_thumbnail_bg(wid);
             }
         }
 
         while let Ok(cmd) = self.hotkey_rx.try_recv() {
+            let was_active = self.session.active;
             let action = match cmd {
                 HotkeyCommand::Trigger { forward } => {
-                    if !self.session.active {
-                        // User explicitly started a switch: live OS focus is authoritative.
+                    if !was_active {
                         self.pending_commit = None;
                         let (_, parent_map) = self.refresh_windows();
                         let active_wid = self.sync_live_focus(&parent_map, false);
                         let ordered = self.store.ordered_ids();
-                        self.session
-                            .on_trigger(forward, &ordered, active_wid.is_some())
+                        self.session.on_trigger(forward, &ordered, active_wid.is_some())
                     } else {
                         self.session.on_trigger(forward, &[], true)
                     }
@@ -724,74 +656,54 @@ impl DaemonState {
 
             match action {
                 SwitcherAction::None => {}
-                SwitcherAction::ShowOrUpdate {
-                    items,
-                    selected_index,
-                } => {
+                SwitcherAction::ShowOrUpdate { items, selected_index } => {
                     self.hud_active_flag.store(true, Ordering::Release);
                     self.render_hud(&items, selected_index);
-                    let thumbs = self.thumbs.clone();
-                    let cfg = self.cfg.clone();
-                    let flag = Arc::clone(&self.hud_active_flag);
-                    let dirty = Arc::clone(&self.thumbs_dirty_flag);
-                    let wake_cb = Arc::clone(&self.wake_fn);
-                    let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                        if flag.load(Ordering::Acquire) {
-                            dirty.store(true, Ordering::Release);
-                            wake_cb();
-                        }
-                    });
-                    thumbs.refresh_async(
-                        items,
-                        cfg.capture_backend,
-                        cfg.thumbnail_width as usize,
-                        cfg.thumbnail_height as usize,
-                        cb,
-                    );
+                    // Only capture async thumbnails when opening the HUD, not on every Tab/Arrow step.
+                    if !was_active {
+                        let flag = Arc::clone(&self.hud_active_flag);
+                        let dirty = Arc::clone(&self.thumbs_dirty_flag);
+                        let wake_cb = Arc::clone(&self.wake_fn);
+                        self.thumbs.refresh_async(
+                            items,
+                            self.cfg.capture_backend,
+                            self.cfg.thumbnail_width as usize,
+                            self.cfg.thumbnail_height as usize,
+                            Arc::new(move || {
+                                if flag.load(Ordering::Acquire) {
+                                    dirty.store(true, Ordering::Release);
+                                    wake_cb();
+                                }
+                            }),
+                        );
+                    }
                 }
                 SwitcherAction::Commit(wid) => {
-                    self.hud_active_flag.store(false, Ordering::Release);
-                    self.hud.hide();
+                    self.hide_hud();
                     if let Some(win) = self.store.get(wid).cloned() {
-                        self.pending_commit = Some(PendingCommit {
-                            wid,
-                            pid: win.pid,
-                            at: Instant::now(),
-                        });
+                        self.pending_commit = Some(PendingCommit { wid, pid: win.pid, at: Instant::now() });
                         self.store.record_focus(wid);
                         if let Err(err) = focus_window(&win, &self.ax_cache) {
                             log::warn!("Failed to focus window {wid}: {err}");
                         }
                     }
                 }
-                SwitcherAction::Cancel => {
-                    self.hud_active_flag.store(false, Ordering::Release);
-                    self.hud.hide();
-                }
+                SwitcherAction::Cancel => self.hide_hud(),
             }
         }
+
         if self.thumbs_dirty_flag.swap(false, Ordering::AcqRel) && self.session.active {
             let items = self.session.items.clone();
             let selected = self.session.selected_index;
             self.render_hud(&items, selected);
         }
-        let hide_gen = self.toast_hide_gen.swap(0, Ordering::AcqRel);
-        if hide_gen != 0
-            && hide_gen == self.toast_gen.load(Ordering::Acquire)
-            && !self.session.active
-        {
-            self.hud.hide();
-        }
     }
 
     fn render_hud(&mut self, item_ids: &[u32], selected_index: usize) {
-        let windows: Vec<_> = item_ids
-            .iter()
-            .filter_map(|id| self.store.get(*id).cloned())
-            .collect();
-        let snapshot = self.thumbs.snapshot();
-        self.hud
-            .show_or_update(&windows, selected_index, &snapshot, &self.cfg);
+        let windows: Vec<&WindowInfo> = item_ids.iter().filter_map(|id| self.store.get(*id)).collect();
+        let thumb_gen = self.thumbs.generation();
+        let (hud, cfg) = (&mut self.hud, &self.cfg);
+        self.thumbs.with_items(|thumbs| hud.show_or_update(&windows, selected_index, thumbs, thumb_gen, cfg));
     }
 }
 
@@ -806,11 +718,10 @@ fn run_daemon(cfg: Config, own_pid: i32) {
     }
     log::info!(
         "Starting alttab-rs (accessibility={}, screen_recording={})",
-        perms.accessibility,
-        perms.screen_recording
+        perms.accessibility, perms.screen_recording
     );
     if !perms.accessibility {
-        log::warn!("Accessibility/control permission not granted: global hotkeys and AX window raising require it (on macOS 27+, check Privacy & Security -> System & App Protection Override).");
+        log::warn!("Accessibility/control permission not granted: global hotkeys and AX window raising require it.");
     }
     if !perms.screen_recording {
         log::warn!("Screen Recording permission not granted: thumbnails will fall back to app icons.");
@@ -820,130 +731,107 @@ fn run_daemon(cfg: Config, own_pid: i32) {
     let (system_tx, system_rx) = mpsc::channel();
     let hud_active_flag = Arc::new(AtomicBool::new(false));
     let thumbs_dirty_flag = Arc::new(AtomicBool::new(false));
-    let toast_gen = Arc::new(AtomicU64::new(0));
-    let toast_hide_gen = Arc::new(AtomicU64::new(0));
+    let wake_scheduled = Arc::new(AtomicBool::new(false));
     let hotkey_cfg = Arc::new(AtomicHotkeyConfig::from_config(&cfg));
 
-    let sighup_read_fd = if let Some((read_fd, write_fd)) = create_sighup_pipe() {
-        SIGHUP_WRITE_FD.store(write_fd, Ordering::Release);
-        Some(read_fd)
-    } else {
-        log::warn!("Failed to create SIGHUP self-pipe; SIGHUP live reload disabled");
-        None
+    let wake_data_ptr = Box::into_raw(Box::new(MainWakeData {
+        state: RefCell::new(DaemonState {
+            store: WindowStore::new(),
+            session: SwitcherSession::new(),
+            ax_cache: AxWindowCache::new(),
+            ax_observers: None,
+            thumbs: ThumbnailCache::new(cfg.capture_concurrency),
+            hud: HudController::new(mtm),
+            cfg: cfg.clone(),
+            hotkey_cfg: Arc::clone(&hotkey_cfg),
+            own_pid,
+            pending_commit: None,
+            hud_active_flag: Arc::clone(&hud_active_flag),
+            thumbs_dirty_flag: Arc::clone(&thumbs_dirty_flag),
+            toast_gen: 0,
+            wake_data_ptr: ptr::null(),
+            wake_fn: Arc::new(|| {}),
+            hotkey_rx,
+            system_rx,
+        }),
+        scheduled: Arc::clone(&wake_scheduled),
+    }));
+
+    // Zero-allocation coalesced main-thread wakeup source on the main CFRunLoop.
+    let (main_rl, main_source) = unsafe {
+        let rl = CFRunLoopGetMain();
+        let retained_rl = OwnedCF::retain(rl as CFTypeRef).expect("CFRunLoopGetMain returned null");
+        let mut ctx = CFRunLoopSourceContext {
+            info: wake_data_ptr as *mut c_void,
+            perform: Some(main_wake_perform),
+            ..Default::default()
+        };
+        let source = OwnedCF::from_owned(CFRunLoopSourceCreate(ptr::null(), 0, &mut ctx) as CFTypeRef)
+            .expect("CFRunLoopSourceCreate returned null");
+        CFRunLoopAddSource(rl, source.as_ptr() as CFRunLoopSourceRef, kCFRunLoopCommonModes);
+        (retained_rl, source)
     };
 
-    unsafe {
-        libc::signal(libc::SIGHUP, handle_sighup as *const () as libc::sighandler_t);
-    }
-
-    let ax_cache = AxWindowCache::new();
-    let store = WindowStore::new();
-    let thumbs = ThumbnailCache::new(cfg.capture_concurrency);
-
-    // Safety: DaemonState is only ever accessed on the main thread via `dispatch_to_main`.
-    struct MainThreadState(Mutex<DaemonState>);
-    unsafe impl Send for MainThreadState {}
-    unsafe impl Sync for MainThreadState {}
-
-    let noop_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let main_state = Arc::new(MainThreadState(Mutex::new(DaemonState {
-        store,
-        session: SwitcherSession::new(),
-        ax_cache,
-        ax_observers: None,
-        thumbs,
-        hud: HudController::new(mtm),
-        cfg: cfg.clone(),
-        hotkey_cfg: Arc::clone(&hotkey_cfg),
-        own_pid,
-        pending_commit: None,
-        hud_active_flag: Arc::clone(&hud_active_flag),
-        thumbs_dirty_flag: Arc::clone(&thumbs_dirty_flag),
-        toast_gen: Arc::clone(&toast_gen),
-        toast_hide_gen: Arc::clone(&toast_hide_gen),
-        wake_fn: noop_wake,
-        hotkey_rx,
-        system_rx,
-    })));
-
     let wake_fn: Arc<dyn Fn() + Send + Sync> = {
-        let ms = Arc::clone(&main_state);
+        let (scheduled, rl, src) = (Arc::clone(&wake_scheduled), main_rl.clone(), main_source.clone());
         Arc::new(move || {
-            let ms_inner = Arc::clone(&ms);
-            dispatch_to_main(move || {
-                if let Ok(mut guard) = ms_inner.0.lock() {
-                    guard.drain_events();
+            if !scheduled.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    CFRunLoopSourceSignal(src.as_ptr() as CFRunLoopSourceRef);
+                    CFRunLoopWakeUp(rl.as_ptr() as CFRunLoopRef);
                 }
-            });
+            }
         })
     };
 
-    let ax_observers = match AxObserverManager::spawn(
-        own_pid,
-        cfg.ax_timeout_secs,
-        system_tx.clone(),
-        Arc::clone(&wake_fn),
-    ) {
-        Ok(mgr) => Some(mgr),
-        Err(err) => {
-            log::error!("Failed to spawn per-app AXObserver manager: {err}");
-            None
+    // Zero-thread SIGHUP live config reload via GCD dispatch_source on the main queue.
+    let _sighup_source = unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        let src = dispatch_source_create(dispatch_source_type_signal(), libc::SIGHUP as usize, 0, dispatch_main_queue());
+        if !src.is_null() {
+            dispatch_set_context(src, wake_data_ptr as *mut c_void);
+            dispatch_source_set_event_handler_f(src, sighup_handler);
+            dispatch_resume(src);
+        } else {
+            log::warn!("Failed to create SIGHUP dispatch source; SIGHUP live reload disabled");
         }
+        src
     };
 
-    if let Ok(mut guard) = main_state.0.lock() {
-        guard.wake_fn = Arc::clone(&wake_fn);
-        guard.ax_observers = ax_observers;
-        // Seed initial window list, attach AX observers to running regular apps, and sync live focus.
-        let (_, parent_map) = guard.refresh_windows();
-        guard.sync_live_focus(&parent_map, false);
-        let initial_ids = guard.store.ordered_ids();
-        guard.thumbs.refresh_async(
+    let ax_observers = AxObserverManager::spawn(own_pid, cfg.ax_timeout_secs, system_tx.clone(), Arc::clone(&wake_fn))
+        .map_err(|err| log::error!("Failed to spawn per-app AXObserver manager: {err}"))
+        .ok();
+
+    {
+        let mut state = unsafe { (*wake_data_ptr).state.borrow_mut() };
+        state.wake_data_ptr = wake_data_ptr;
+        state.wake_fn = Arc::clone(&wake_fn);
+        state.ax_observers = ax_observers;
+        let (_, parent_map) = state.refresh_windows();
+        state.sync_live_focus(&parent_map, false);
+        let initial_ids = state.store.ordered_ids();
+        state.thumbs.refresh_async(
             initial_ids,
-            guard.cfg.capture_backend,
-            guard.cfg.thumbnail_width as usize,
-            guard.cfg.thumbnail_height as usize,
+            state.cfg.capture_backend,
+            state.cfg.thumbnail_width as usize,
+            state.cfg.thumbnail_height as usize,
             Arc::new(|| {}),
         );
     }
 
-    // Block on the SIGHUP self-pipe so `kill -HUP <pid>` triggers instant live config reload
-    // with zero polling and zero idle CPU wakeups.
-    if let Some(read_fd) = sighup_read_fd {
-        let wake_sighup = Arc::clone(&wake_fn);
-        let _ = std::thread::Builder::new()
-            .name("alttab-rs-sighup".to_string())
-            .spawn(move || {
-                let mut buf = [0u8; 16];
-                loop {
-                    let n = unsafe {
-                        libc::read(
-                            read_fd,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                        )
-                    };
-                    if n > 0 {
-                        wake_sighup();
-                    } else if n == 0
-                        || std::io::Error::last_os_error().kind()
-                            != std::io::ErrorKind::Interrupted
-                    {
-                        break;
-                    }
-                }
-            });
-    }
-
     let _observer = WorkspaceObserver::register(system_tx, Arc::clone(&wake_fn));
-    if let Err(err) = spawn_hotkey_tap(
-        hotkey_cfg,
-        Arc::clone(&hud_active_flag),
-        hotkey_tx,
-        wake_fn,
-    ) {
+    if let Err(err) = spawn_hotkey_tap(hotkey_cfg, hud_active_flag, hotkey_tx, wake_fn) {
         log::error!("Failed to spawn hotkey tap thread: {err}");
     }
 
     app.run();
+
+    unsafe {
+        CFRunLoopRemoveSource(
+            main_rl.as_ptr() as CFRunLoopRef,
+            main_source.as_ptr() as CFRunLoopSourceRef,
+            kCFRunLoopCommonModes,
+        );
+        drop(Box::from_raw(wake_data_ptr));
+    }
 }

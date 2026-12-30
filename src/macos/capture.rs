@@ -1,25 +1,30 @@
 use crate::config::CaptureBackend;
 use crate::macos::ffi::{
-    CFArrayGetCount, CFArrayGetValueAtIndex, CGBitmapContextCreate, CGColorSpaceCreateDeviceRGB,
-    CGColorSpaceRelease, CGContextDrawImage, CGContextRelease, CGPointC, CGRectC, CGSizeC,
+    cf_const, CFArrayGetCount, CFArrayGetValueAtIndex, CFURLCreateFromFileSystemRepresentation,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpaceCreateDeviceRGB,
+    CGColorSpaceRelease, CGContextDrawImage, CGContextRelease, CGContextSetInterpolationQuality,
+    CGImageDestinationAddImage, CGImageDestinationCreateWithURL, CGImageDestinationFinalize,
     OwnedCF, OwnedCGImage, PrivateApis, K_CGS_CAPTURE_BEST_RESOLUTION,
     K_CGS_CAPTURE_IGNORE_GLOBAL_CLIP_SHAPE, K_CGS_CAPTURE_NOMINAL_RESOLUTION,
+    K_CG_BITMAP_RGBA8_PREMULTIPLIED, K_CG_INTERPOLATION_MEDIUM,
 };
 use crate::macos::permissions::has_screen_recording_permission;
 use crate::state::WindowId;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::AnyThread;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSError;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::ptr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -31,10 +36,12 @@ pub struct Thumbnail {
     pub backend: &'static str,
 }
 
-#[derive(Clone)]
-pub struct ThumbnailCache {
-    inner: Arc<Mutex<CacheState>>,
-    concurrency: Arc<AtomicUsize>,
+struct CaptureJob {
+    wids: Vec<WindowId>,
+    backend: CaptureBackend,
+    target_w: usize,
+    target_h: usize,
+    on_updated: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -43,37 +50,47 @@ struct CacheState {
     in_flight: HashSet<WindowId>,
 }
 
+#[derive(Default)]
+struct WorkerQueue {
+    jobs: VecDeque<CaptureJob>,
+    started: bool,
+}
+
+#[derive(Clone)]
+pub struct ThumbnailCache {
+    inner: Arc<Mutex<CacheState>>,
+    generation: Arc<AtomicU64>,
+    concurrency: Arc<AtomicUsize>,
+    worker: Arc<(Mutex<WorkerQueue>, Condvar)>,
+}
+
 struct SendSCWindow(Retained<SCWindow>);
-// Safety: Objective-C SCWindow is retained and only read on the caller thread to construct SCContentFilter.
+// Safety: Objective-C SCWindow is retained and read-only when building SCContentFilter.
 unsafe impl Send for SendSCWindow {}
 
 impl ThumbnailCache {
     pub fn new(concurrency: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(CacheState::default())),
+            generation: Arc::new(AtomicU64::new(0)),
             concurrency: Arc::new(AtomicUsize::new(concurrency.max(1))),
+            worker: Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new())),
         }
     }
 
     pub fn set_concurrency(&self, concurrency: usize) {
-        self.concurrency
-            .store(concurrency.max(1), Ordering::Release);
+        self.concurrency.store(concurrency.max(1), Ordering::Release);
     }
 
-    pub fn get(&self, wid: WindowId) -> Option<Thumbnail> {
-        self.inner.lock().ok()?.items.get(&wid).cloned()
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
-    pub fn snapshot(&self) -> HashMap<WindowId, Thumbnail> {
-        self.inner
-            .lock()
-            .map(|g| g.items.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn insert(&self, wid: WindowId, thumb: Thumbnail) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.items.insert(wid, thumb);
+    /// Borrows the cached thumbnail map under lock without cloning every `CGImage` entry.
+    pub fn with_items<R>(&self, f: impl FnOnce(&HashMap<WindowId, Thumbnail>) -> R) -> R {
+        match self.inner.lock() {
+            Ok(guard) => f(&guard.items),
+            Err(_) => f(&HashMap::new()),
         }
     }
 
@@ -82,15 +99,19 @@ impl ThumbnailCache {
             return;
         }
         if let Ok(mut g) = self.inner.lock() {
+            let mut changed = false;
             for id in removed {
-                g.items.remove(id);
+                changed |= g.items.remove(id).is_some();
                 g.in_flight.remove(id);
+            }
+            if changed {
+                self.generation.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
 
-    /// Captures a batch of windows asynchronously, deduplicating in-flight requests.
-    /// Fetches `SCShareableContent` at most once per batch when falling back to ScreenCaptureKit.
+    /// Enqueues a batch of windows for asynchronous capture on a single lazy persistent worker
+    /// thread (zero thread-spawn churn, zero idle wakeups).
     pub fn refresh_async(
         &self,
         wids: Vec<WindowId>,
@@ -104,23 +125,18 @@ impl ThumbnailCache {
         }
 
         let to_capture: Vec<WindowId> = {
-            let Ok(mut g) = self.inner.lock() else {
-                return;
-            };
+            let Ok(mut g) = self.inner.lock() else { return };
             let now = Instant::now();
             wids.into_iter()
                 .filter(|wid| {
-                    if g.in_flight.contains(wid) {
+                    if g.in_flight.contains(wid)
+                        || g.items
+                            .get(wid)
+                            .is_some_and(|e| now.duration_since(e.captured_at) < Duration::from_secs(2))
+                    {
                         return false;
                     }
-                    // Avoid re-capturing fresh thumbnails within 2 seconds.
-                    if let Some(existing) = g.items.get(wid) {
-                        if now.duration_since(existing.captured_at) < Duration::from_secs(2) {
-                            return false;
-                        }
-                    }
-                    g.in_flight.insert(*wid);
-                    true
+                    g.in_flight.insert(*wid)
                 })
                 .collect()
         };
@@ -129,39 +145,65 @@ impl ThumbnailCache {
             return;
         }
 
-        let cache = self.clone();
-        let concurrency = self.concurrency.load(Ordering::Acquire);
-        let _ = std::thread::Builder::new()
-            .name("alttab-rs-capture".to_string())
-            .spawn(move || {
-                let results = capture_batch(&to_capture, backend, target_w, target_h, concurrency);
-                let mut any_updated = false;
-                if let Ok(mut g) = cache.inner.lock() {
-                    for wid in &to_capture {
-                        g.in_flight.remove(wid);
-                    }
-                    for (wid, outcome) in results {
-                        match outcome {
-                            Ok(thumb) => {
-                                log::info!(
-                                    "Captured wid={wid} via {} ({}x{})",
-                                    thumb.backend,
-                                    thumb.width,
-                                    thumb.height
-                                );
-                                g.items.insert(wid, thumb);
-                                any_updated = true;
-                            }
-                            Err(err) => {
-                                log::warn!("Capture failed for wid={wid}: {err}");
-                            }
+        let (lock, cvar) = &*self.worker;
+        let Ok(mut q) = lock.lock() else { return };
+        q.jobs.push_back(CaptureJob {
+            wids: to_capture,
+            backend,
+            target_w,
+            target_h,
+            on_updated,
+        });
+        if !q.started {
+            q.started = true;
+            let cache = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("alttab-rs-capture".to_string())
+                .spawn(move || cache.worker_loop());
+        }
+        cvar.notify_one();
+    }
+
+    fn worker_loop(self) {
+        let (lock, cvar) = &*self.worker;
+        loop {
+            let job = {
+                let Ok(mut q) = lock.lock() else { return };
+                while q.jobs.is_empty() {
+                    q = match cvar.wait(q) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
+                q.jobs.pop_front().expect("non-empty queue")
+            };
+
+            let concurrency = self.concurrency.load(Ordering::Acquire);
+            let results = capture_batch(&job.wids, job.backend, job.target_w, job.target_h, concurrency);
+
+            let mut any_updated = false;
+            if let Ok(mut g) = self.inner.lock() {
+                for wid in &job.wids {
+                    g.in_flight.remove(wid);
+                }
+                for (wid, outcome) in results {
+                    match outcome {
+                        Ok(thumb) => {
+                            log::debug!("Captured wid={wid} via {} ({}x{})", thumb.backend, thumb.width, thumb.height);
+                            g.items.insert(wid, thumb);
+                            any_updated = true;
                         }
+                        Err(err) => log::warn!("Capture failed for wid={wid}: {err}"),
                     }
                 }
                 if any_updated {
-                    on_updated();
+                    self.generation.fetch_add(1, Ordering::AcqRel);
                 }
-            });
+            }
+            if any_updated {
+                (job.on_updated)();
+            }
+        }
     }
 }
 
@@ -173,28 +215,26 @@ pub fn capture_batch(
     target_h: usize,
     concurrency: usize,
 ) -> HashMap<WindowId, Result<Thumbnail, String>> {
-    let mut results: HashMap<WindowId, Result<Thumbnail, String>> = HashMap::new();
+    let mut results = HashMap::new();
     if backend == CaptureBackend::IconOnly || wids.is_empty() {
         return results;
     }
 
-    let mut need_sck: Vec<WindowId> = Vec::new();
-    let mut sl_errors: HashMap<WindowId, String> = HashMap::new();
+    let mut need_sck = Vec::new();
+    let mut sl_errors = HashMap::new();
 
     match backend {
         CaptureBackend::IconOnly => return results,
         CaptureBackend::SkyLight => {
             for &wid in wids {
-                results.insert(wid, capture_skylight(wid));
+                results.insert(wid, capture_skylight(wid, target_w, target_h));
             }
             return results;
         }
-        CaptureBackend::ScreenCaptureKit => {
-            need_sck.extend_from_slice(wids);
-        }
+        CaptureBackend::ScreenCaptureKit => need_sck.extend_from_slice(wids),
         CaptureBackend::Auto => {
             for &wid in wids {
-                match capture_skylight(wid) {
+                match capture_skylight(wid, target_w, target_h) {
                     Ok(thumb) => {
                         results.insert(wid, Ok(thumb));
                     }
@@ -211,48 +251,78 @@ pub fn capture_batch(
         return results;
     }
 
-    let sck_results = capture_screencapturekit_batch(&need_sck, target_w, target_h, concurrency);
+    let mut sck_results = capture_screencapturekit_batch(&need_sck, target_w, target_h, concurrency);
     for wid in need_sck {
-        let outcome = match sck_results.get(&wid) {
-            Some(Ok(thumb)) => Ok(thumb.clone()),
-            Some(Err(sck_err)) => {
-                if let Some(sl_err) = sl_errors.get(&wid) {
-                    Err(format!("SkyLight: {sl_err} | ScreenCaptureKit: {sck_err}"))
-                } else {
-                    Err(format!("ScreenCaptureKit: {sck_err}"))
-                }
-            }
-            None => {
-                let sck_err = "no result returned";
-                if let Some(sl_err) = sl_errors.get(&wid) {
-                    Err(format!("SkyLight: {sl_err} | ScreenCaptureKit: {sck_err}"))
-                } else {
-                    Err(format!("ScreenCaptureKit: {sck_err}"))
+        let outcome = match sck_results.remove(&wid) {
+            Some(Ok(thumb)) => Ok(thumb),
+            other => {
+                let sck_err = match other {
+                    Some(Err(e)) => e,
+                    _ => "no result returned".to_string(),
+                };
+                match sl_errors.remove(&wid) {
+                    Some(sl_err) => Err(format!("SkyLight: {sl_err} | ScreenCaptureKit: {sck_err}")),
+                    None => Err(format!("ScreenCaptureKit: {sck_err}")),
                 }
             }
         };
         results.insert(wid, outcome);
     }
-
     results
 }
 
-pub fn capture_window(
-    wid: WindowId,
-    backend: CaptureBackend,
-    target_w: usize,
-    target_h: usize,
-) -> Result<Thumbnail, String> {
-    capture_batch(&[wid], backend, target_w, target_h, 1)
-        .remove(&wid)
-        .unwrap_or_else(|| Err("capture returned no result".to_string()))
+fn compute_retina_dims(frame_w: f64, frame_h: f64, target_w: usize, target_h: usize) -> (usize, usize) {
+    let max_w = (target_w * 2).max(160) as f64;
+    let max_h = (target_h * 2).max(100) as f64;
+    if frame_w <= 1.0 || frame_h <= 1.0 {
+        return (max_w as usize, max_h as usize);
+    }
+    let scale = (max_w / frame_w).min(max_h / frame_h);
+    (
+        (frame_w * scale).round().max(1.0) as usize,
+        (frame_h * scale).round().max(1.0) as usize,
+    )
 }
 
-pub fn capture_skylight(wid: WindowId) -> Result<Thumbnail, String> {
+/// Downscales an oversized `CGImage` to Retina thumbnail dimensions (`<= 2x target_w x 2x target_h`)
+/// so the full-resolution WindowServer `IOSurface` backing can be released immediately.
+fn downscale_cg_image(src: OwnedCGImage, target_w: usize, target_h: usize) -> OwnedCGImage {
+    let (src_w, src_h) = (src.width(), src.height());
+    let (out_w, out_h) = compute_retina_dims(src_w as f64, src_h as f64, target_w, target_h);
+    if src_w <= out_w && src_h <= out_h {
+        return src;
+    }
+
+    unsafe {
+        let color_space = CGColorSpaceCreateDeviceRGB();
+        if color_space.is_null() {
+            return src;
+        }
+        let ctx = CGBitmapContextCreate(
+            ptr::null_mut(),
+            out_w,
+            out_h,
+            8,
+            0,
+            color_space,
+            K_CG_BITMAP_RGBA8_PREMULTIPLIED,
+        );
+        CGColorSpaceRelease(color_space);
+        if ctx.is_null() {
+            return src;
+        }
+        CGContextSetInterpolationQuality(ctx, K_CG_INTERPOLATION_MEDIUM);
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(out_w as f64, out_h as f64));
+        CGContextDrawImage(ctx, rect, src.as_ptr());
+        let scaled_ptr = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        OwnedCF::from_owned(scaled_ptr).map(OwnedCGImage).unwrap_or(src)
+    }
+}
+
+pub fn capture_skylight(wid: WindowId, target_w: usize, target_h: usize) -> Result<Thumbnail, String> {
     let apis = PrivateApis::get();
-    let (Some(conn_fn), Some(capture_fn)) =
-        (apis.cgs_main_connection_id, apis.cgs_hw_capture_window_list)
-    else {
+    let (Some(conn_fn), Some(capture_fn)) = (apis.cgs_main_connection_id, apis.cgs_hw_capture_window_list) else {
         return Err("CGSHWCaptureWindowList or CGSMainConnectionID unavailable".to_string());
     };
 
@@ -261,36 +331,30 @@ pub fn capture_skylight(wid: WindowId) -> Result<Thumbnail, String> {
         if cid == 0 {
             return Err("CGSMainConnectionID returned 0".to_string());
         }
-        let option_sets: [(u32, &str); 4] = [
-            (
-                K_CGS_CAPTURE_IGNORE_GLOBAL_CLIP_SHAPE | K_CGS_CAPTURE_NOMINAL_RESOLUTION,
-                "ignore_clip|nominal",
-            ),
+        const OPTION_SETS: [(u32, &str); 4] = [
+            (K_CGS_CAPTURE_IGNORE_GLOBAL_CLIP_SHAPE | K_CGS_CAPTURE_NOMINAL_RESOLUTION, "ignore_clip|nominal"),
             (K_CGS_CAPTURE_NOMINAL_RESOLUTION, "nominal"),
             (K_CGS_CAPTURE_BEST_RESOLUTION, "best"),
             (0, "default"),
         ];
-        let mut attempts = Vec::with_capacity(option_sets.len());
-        for (opts, label) in option_sets {
-            let raw_arr = capture_fn(cid, &wid, 1, opts);
-            let Some(arr) = OwnedCF::from_owned(raw_arr) else {
+        let mut attempts = Vec::with_capacity(OPTION_SETS.len());
+        for (opts, label) in OPTION_SETS {
+            let Some(arr) = OwnedCF::from_owned(capture_fn(cid, &wid, 1, opts)) else {
                 attempts.push(format!("{label}=null"));
                 continue;
             };
-            let count = CFArrayGetCount(arr.as_ptr());
-            if count <= 0 {
+            if CFArrayGetCount(arr.as_ptr()) <= 0 {
                 attempts.push(format!("{label}=empty"));
                 continue;
             }
-            let img_ptr = CFArrayGetValueAtIndex(arr.as_ptr(), 0);
-            let Some(img_cf) = OwnedCF::retain(img_ptr) else {
+            let Some(img_cf) = OwnedCF::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0)) else {
                 attempts.push(format!("{label}=null_item"));
                 continue;
             };
-            let cg_image = OwnedCGImage(img_cf);
-            let width = cg_image.width();
-            let height = cg_image.height();
-            if width > 0 && height > 0 {
+            let raw_img = OwnedCGImage(img_cf);
+            if raw_img.width() > 0 && raw_img.height() > 0 {
+                let cg_image = downscale_cg_image(raw_img, target_w, target_h);
+                let (width, height) = (cg_image.width(), cg_image.height());
                 return Ok(Thumbnail {
                     cg_image,
                     width,
@@ -301,10 +365,7 @@ pub fn capture_skylight(wid: WindowId) -> Result<Thumbnail, String> {
             }
             attempts.push(format!("{label}=0x0"));
         }
-        Err(format!(
-            "CGSHWCaptureWindowList returned no image ({})",
-            attempts.join(", ")
-        ))
+        Err(format!("CGSHWCaptureWindowList returned no image ({})", attempts.join(", ")))
     }
 }
 
@@ -313,140 +374,80 @@ fn format_nserror(err_ptr: *mut NSError) -> String {
         return "unknown error".to_string();
     }
     let err = unsafe { &*err_ptr };
-    format!(
-        "{} (domain={}, code={})",
-        err.localizedDescription(),
-        err.domain(),
-        err.code()
-    )
-}
-
-fn compute_retina_dims(frame_w: f64, frame_h: f64, target_w: usize, target_h: usize) -> (usize, usize) {
-    let max_w = (target_w * 2).max(160) as f64;
-    let max_h = (target_h * 2).max(100) as f64;
-    if frame_w <= 1.0 || frame_h <= 1.0 {
-        return (max_w as usize, max_h as usize);
-    }
-    let scale = (max_w / frame_w).min(max_h / frame_h);
-    let out_w = (frame_w * scale).round().max(1.0) as usize;
-    let out_h = (frame_h * scale).round().max(1.0) as usize;
-    (out_w, out_h)
+    format!("{} (domain={}, code={})", err.localizedDescription(), err.domain(), err.code())
 }
 
 fn fetch_sc_windows(target_wids: &HashSet<WindowId>) -> Result<HashMap<WindowId, SendSCWindow>, String> {
-    let (content_tx, content_rx) =
-        mpsc::channel::<Result<HashMap<WindowId, SendSCWindow>, String>>();
+    let (tx, rx) = mpsc::channel();
     let wanted = target_wids.clone();
 
-    let content_block = RcBlock::new(
-        move |content_ptr: *mut SCShareableContent, err_ptr: *mut NSError| {
-            if !err_ptr.is_null() {
-                let _ = content_tx.send(Err(format!(
-                    "SCShareableContent failed: {}",
-                    format_nserror(err_ptr)
-                )));
-                return;
-            }
-            if content_ptr.is_null() {
-                let _ = content_tx.send(Err("SCShareableContent returned null".to_string()));
-                return;
-            }
-            let content = unsafe { &*content_ptr };
-            let windows = unsafe { content.windows() };
-            let mut found = HashMap::new();
-            for win in windows.iter() {
-                let wid = unsafe { win.windowID() };
-                if wanted.contains(&wid) {
-                    if let Some(retained) = unsafe { Retained::retain(&*win as *const _ as *mut SCWindow) } {
-                        found.insert(wid, SendSCWindow(retained));
-                    }
+    let block = RcBlock::new(move |content_ptr: *mut SCShareableContent, err_ptr: *mut NSError| {
+        if !err_ptr.is_null() {
+            let _ = tx.send(Err(format!("SCShareableContent failed: {}", format_nserror(err_ptr))));
+            return;
+        }
+        if content_ptr.is_null() {
+            let _ = tx.send(Err("SCShareableContent returned null".to_string()));
+            return;
+        }
+        let mut found = HashMap::new();
+        for win in unsafe { (&*content_ptr).windows() }.iter() {
+            let wid = unsafe { win.windowID() };
+            if wanted.contains(&wid) {
+                if let Some(retained) = unsafe { Retained::retain(&*win as *const _ as *mut SCWindow) } {
+                    found.insert(wid, SendSCWindow(retained));
                 }
             }
-            let _ = content_tx.send(Ok(found));
-        },
-    );
+        }
+        let _ = tx.send(Ok(found));
+    });
 
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
             true,
             false,
-            &content_block,
+            &block,
         );
     }
 
-    match content_rx.recv_timeout(Duration::from_millis(3000)) {
-        Ok(res) => res,
-        Err(_) => Err("SCShareableContent timed out after 3000ms".to_string()),
-    }
+    rx.recv_timeout(Duration::from_millis(3000))
+        .unwrap_or_else(|_| Err("SCShareableContent timed out after 3000ms".to_string()))
 }
 
-pub fn capture_screencapturekit(
-    wid: WindowId,
-    target_w: usize,
-    target_h: usize,
-) -> Result<Thumbnail, String> {
-    capture_screencapturekit_batch(&[wid], target_w, target_h, 1)
-        .remove(&wid)
-        .unwrap_or_else(|| Err("no result returned".to_string()))
-}
-
-fn capture_single_sc_window(
-    sc_win: &SCWindow,
-    target_w: usize,
-    target_h: usize,
-) -> Result<Thumbnail, String> {
-    let (img_tx, img_rx) = mpsc::channel::<Result<OwnedCGImage, String>>();
-    let img_block = RcBlock::new(move |img_ptr: *mut CGImage, err_ptr: *mut NSError| {
-        if !err_ptr.is_null() {
-            let _ = img_tx.send(Err(format!(
-                "SCScreenshotManager failed: {}",
-                format_nserror(err_ptr)
-            )));
-            return;
-        }
-        if img_ptr.is_null() {
-            let _ = img_tx.send(Err("SCScreenshotManager returned null image".to_string()));
-            return;
-        }
-        match unsafe { OwnedCF::retain(img_ptr as *const c_void) }.map(OwnedCGImage) {
-            Some(owned) => {
-                let _ = img_tx.send(Ok(owned));
-            }
-            None => {
-                let _ = img_tx.send(Err("Failed to retain CGImage".to_string()));
-            }
-        }
+fn capture_single_sc_window(sc_win: &SCWindow, target_w: usize, target_h: usize) -> Result<Thumbnail, String> {
+    let (tx, rx) = mpsc::channel();
+    let block = RcBlock::new(move |img_ptr: *mut CGImage, err_ptr: *mut NSError| {
+        let outcome = if !err_ptr.is_null() {
+            Err(format!("SCScreenshotManager failed: {}", format_nserror(err_ptr)))
+        } else if img_ptr.is_null() {
+            Err("SCScreenshotManager returned null image".to_string())
+        } else {
+            unsafe { OwnedCF::retain(img_ptr as *const c_void) }
+                .map(OwnedCGImage)
+                .ok_or_else(|| "Failed to retain CGImage".to_string())
+        };
+        let _ = tx.send(outcome);
     });
 
     unsafe {
         let frame = sc_win.frame();
         let (out_w, out_h) = compute_retina_dims(frame.size.width, frame.size.height, target_w, target_h);
-        let filter =
-            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), sc_win);
+        let filter = SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), sc_win);
         let cfg = SCStreamConfiguration::new();
         cfg.setWidth(out_w);
         cfg.setHeight(out_h);
         cfg.setShowsCursor(false);
-
-        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-            &filter,
-            &cfg,
-            Some(&img_block),
-        );
+        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &cfg, Some(&block));
     }
 
-    let cg_image = match img_rx.recv_timeout(Duration::from_millis(2500)) {
-        Ok(Ok(img)) => img,
-        Ok(Err(err)) => return Err(err),
-        Err(_) => return Err("SCScreenshotManager timed out after 2500ms".to_string()),
-    };
+    let cg_image = rx
+        .recv_timeout(Duration::from_millis(2500))
+        .unwrap_or_else(|_| Err("SCScreenshotManager timed out after 2500ms".to_string()))?;
 
-    let width = cg_image.width();
-    let height = cg_image.height();
+    let (width, height) = (cg_image.width(), cg_image.height());
     if width == 0 || height == 0 {
         return Err("SCScreenshotManager returned 0x0 image".to_string());
     }
-
     Ok(Thumbnail {
         cg_image,
         width,
@@ -462,121 +463,129 @@ fn capture_screencapturekit_batch(
     target_h: usize,
     concurrency: usize,
 ) -> HashMap<WindowId, Result<Thumbnail, String>> {
-    let mut out = HashMap::new();
     if !has_screen_recording_permission() {
-        for &wid in wids {
-            out.insert(
-                wid,
-                Err("Screen Recording permission not granted".to_string()),
-            );
-        }
-        return out;
+        return wids
+            .iter()
+            .map(|&wid| (wid, Err("Screen Recording permission not granted".to_string())))
+            .collect();
     }
-    let wanted: HashSet<WindowId> = wids.iter().copied().collect();
 
-    let sc_windows = match fetch_sc_windows(&wanted) {
+    let wanted: HashSet<WindowId> = wids.iter().copied().collect();
+    let mut sc_windows = match fetch_sc_windows(&wanted) {
         Ok(map) => map,
-        Err(err) => {
-            for &wid in wids {
-                out.insert(wid, Err(err.clone()));
-            }
-            return out;
-        }
+        Err(err) => return wids.iter().map(|&wid| (wid, Err(err.clone()))).collect(),
     };
 
-    let mut work: Vec<(WindowId, SendSCWindow)> = Vec::new();
+    let mut out = HashMap::with_capacity(wids.len());
+    let mut work = Vec::new();
     for &wid in wids {
-        if let Some(sc_win) = sc_windows.get(&wid) {
-            work.push((wid, SendSCWindow(sc_win.0.clone())));
-        } else {
-            out.insert(
-                wid,
-                Err("window not found in SCShareableContent.windows()".to_string()),
-            );
+        match sc_windows.remove(&wid) {
+            Some(sc_win) => work.push((wid, sc_win)),
+            None => {
+                out.insert(wid, Err("window not found in SCShareableContent.windows()".to_string()));
+            }
         }
     }
-
     if work.is_empty() {
         return out;
     }
 
     let worker_count = concurrency.max(1).min(work.len());
-    let queue = Arc::new(Mutex::new(work));
-    let results = Arc::new(Mutex::new(out));
+    let queue = Mutex::new(work);
+    let results = Mutex::new(out);
 
-    let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let q = Arc::clone(&queue);
-        let r = Arc::clone(&results);
-        handles.push(std::thread::spawn(move || loop {
-            let next = q.lock().ok().and_then(|mut g| g.pop());
-            let Some((wid, sc_win)) = next else {
-                break;
-            };
-            let res = capture_single_sc_window(&sc_win.0, target_w, target_h);
-            if let Ok(mut guard) = r.lock() {
-                guard.insert(wid, res);
-            }
-        }));
-    }
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| loop {
+                let Some((wid, sc_win)) = queue.lock().ok().and_then(|mut g| g.pop()) else {
+                    break;
+                };
+                let res = capture_single_sc_window(&sc_win.0, target_w, target_h);
+                if let Ok(mut guard) = results.lock() {
+                    guard.insert(wid, res);
+                }
+            });
+        }
+    });
 
-    for h in handles {
-        let _ = h.join();
-    }
-
-    Arc::try_unwrap(results)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_default()
+    results.into_inner().unwrap_or_default()
 }
 
-/// Renders a `CGImage` into an RGBA buffer and saves it as a PNG file.
+/// Saves a `CGImage` directly as PNG using macOS's native `ImageIO.framework`.
 pub fn save_cg_image_as_png(cg_image: &OwnedCGImage, path: &Path) -> Result<(usize, usize), String> {
-    let width = cg_image.width();
-    let height = cg_image.height();
+    let (width, height) = (cg_image.width(), cg_image.height());
     if width == 0 || height == 0 {
         return Err("CGImage has zero dimensions".to_string());
     }
 
-    let bytes_per_row = width * 4;
-    let mut rgba = vec![0u8; bytes_per_row * height];
-
-    // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12)
-    let bitmap_info: u32 = 1 | (4 << 12);
-
+    let path_bytes = path.as_os_str().as_encoded_bytes();
     unsafe {
-        let color_space = CGColorSpaceCreateDeviceRGB();
-        if color_space.is_null() {
-            return Err("CGColorSpaceCreateDeviceRGB returned null".to_string());
-        }
-        let ctx = CGBitmapContextCreate(
-            rgba.as_mut_ptr() as *mut c_void,
-            width,
-            height,
-            8,
-            bytes_per_row,
-            color_space,
-            bitmap_info,
-        );
-        CGColorSpaceRelease(color_space);
-        if ctx.is_null() {
-            return Err("CGBitmapContextCreate returned null".to_string());
-        }
-        let rect = CGRectC {
-            origin: CGPointC { x: 0.0, y: 0.0 },
-            size: CGSizeC {
-                width: width as f64,
-                height: height as f64,
-            },
+        let Some(url) = OwnedCF::from_owned(CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            path_bytes.as_ptr(),
+            path_bytes.len() as isize,
+            false,
+        )) else {
+            return Err(format!("Failed to build CFURL for {}", path.display()));
         };
-        CGContextDrawImage(ctx, rect, cg_image.as_ptr());
-        CGContextRelease(ctx);
+
+        let Some(dest) = OwnedCF::from_owned(CGImageDestinationCreateWithURL(
+            url.as_ptr(),
+            cf_const!("public.png"),
+            1,
+            ptr::null(),
+        ) as *const c_void)
+        else {
+            return Err(format!("CGImageDestinationCreateWithURL failed for {}", path.display()));
+        };
+
+        CGImageDestinationAddImage(dest.as_ptr() as *mut c_void, cg_image.as_ptr(), ptr::null());
+        if !CGImageDestinationFinalize(dest.as_ptr() as *mut c_void) {
+            return Err(format!("CGImageDestinationFinalize failed for {}", path.display()));
+        }
+    }
+    Ok((width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_cg_image(w: usize, h: usize) -> OwnedCGImage {
+        unsafe {
+            let cs = CGColorSpaceCreateDeviceRGB();
+            let ctx = CGBitmapContextCreate(ptr::null_mut(), w, h, 8, 0, cs, K_CG_BITMAP_RGBA8_PREMULTIPLIED);
+            CGColorSpaceRelease(cs);
+            let img = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            OwnedCGImage(OwnedCF::from_owned(img).expect("synthetic CGImage"))
+        }
     }
 
-    let img_buf = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
-        .ok_or_else(|| "Failed to construct RgbaImage buffer".to_string())?;
-    img_buf
-        .save(path)
-        .map_err(|e| format!("Failed to save PNG to {}: {e}", path.display()))?;
+    #[test]
+    fn compute_retina_dims_preserves_aspect_and_caps_at_2x_target() {
+        assert_eq!(compute_retina_dims(1470.0, 923.0, 240, 150), (478, 300));
+        assert_eq!(compute_retina_dims(2000.0, 500.0, 240, 150), (480, 120));
+        assert_eq!(compute_retina_dims(0.0, 0.0, 240, 150), (480, 300));
+    }
 
-    Ok((width, height))
+    #[test]
+    fn downscale_and_native_imageio_png_export_work() {
+        let big = synthetic_cg_image(960, 600);
+        let scaled = downscale_cg_image(big, 240, 150);
+        assert_eq!((scaled.width(), scaled.height()), (480, 300));
+
+        // Small image must not be upscaled
+        let small = synthetic_cg_image(120, 80);
+        let kept = downscale_cg_image(small, 240, 150);
+        assert_eq!((kept.width(), kept.height()), (120, 80));
+
+        // Native ImageIO PNG output check
+        let path = std::env::temp_dir().join(format!("alttab_rs_png_test_{}.png", std::process::id()));
+        let dims = save_cg_image_as_png(&kept, &path).expect("ImageIO PNG write");
+        assert_eq!(dims, (120, 80));
+        let bytes = std::fs::read(&path).expect("read PNG");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
+        let _ = std::fs::remove_file(&path);
+    }
 }

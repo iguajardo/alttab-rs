@@ -97,28 +97,24 @@ pub fn config_search_paths_from(
 ) -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::from("/etc/alttab-rs/config.toml")];
 
-    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty()) {
+    fn non_empty(p: Option<&Path>) -> Option<&Path> {
+        p.filter(|p| !p.as_os_str().is_empty())
+    }
+    let home = non_empty(home);
+
+    if let Some(xdg) = non_empty(xdg_config_home) {
         paths.push(xdg.join("alttab-rs").join("config.toml"));
-    } else if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+    } else if let Some(h) = home {
         paths.push(h.join(".config").join("alttab-rs").join("config.toml"));
     }
 
-    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
-        paths.push(
-            h.join("Library")
-                .join("Application Support")
-                .join("alttab-rs")
-                .join("config.toml"),
-        );
-        paths.push(
-            h.join("Library")
-                .join("Application Support")
-                .join("com.local.alttab-rs")
-                .join("config.toml"),
-        );
+    if let Some(h) = home {
+        let app_support = h.join("Library").join("Application Support");
+        paths.push(app_support.join("alttab-rs").join("config.toml"));
+        paths.push(app_support.join("com.local.alttab-rs").join("config.toml"));
     }
 
-    if let Some(explicit) = explicit_override.filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(explicit) = non_empty(explicit_override) {
         paths.push(explicit.to_path_buf());
     }
 
@@ -158,11 +154,7 @@ impl Config {
     /// Loads and layers existing TOML config files from `paths` (lowest → highest precedence).
     /// Fails atomically if any existing file cannot be read, parsed, or contains an invalid key name.
     pub fn load_from_paths(paths: &[PathBuf]) -> Result<ConfigSearchReport, Vec<String>> {
-        let base_str = toml::to_string(&Config::default())
-            .map_err(|e| vec![format!("Failed to serialize default config: {e}")])?;
-        let mut merged: toml::Table =
-            toml::from_str(&base_str).map_err(|e| vec![format!("Default config table error: {e}")])?;
-
+        let mut merged = toml::Table::new();
         let mut loaded_paths = Vec::new();
         let mut errors = Vec::new();
 
@@ -173,9 +165,7 @@ impl Config {
             match std::fs::read_to_string(path) {
                 Ok(contents) => match toml::from_str::<toml::Table>(&contents) {
                     Ok(table) => {
-                        for (k, v) in table {
-                            merged.insert(k, v);
-                        }
+                        merged.extend(table);
                         loaded_paths.push(path.clone());
                     }
                     Err(err) => {
@@ -227,10 +217,6 @@ impl Config {
                 }
             }
         }
-    }
-
-    pub fn load_default() -> Self {
-        Self::load_with_report().config
     }
 }
 

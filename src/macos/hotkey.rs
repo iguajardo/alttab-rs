@@ -1,12 +1,13 @@
 use crate::config::{Config, ModifierKey};
 use crate::macos::ffi::{
-    kCFRunLoopCommonModes, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRun,
-    CFRunLoopSourceRef,
+    kCFRunLoopCommonModes, CFMachPortCreateRunLoopSource, CFRelease, CFRunLoopAddSource,
+    CFRunLoopGetCurrent, CFRunLoopRun, CGEventGetFlags, CGEventGetIntegerValueField, CGEventRef,
+    CGEventTapCreate, CGEventTapEnable, CGEventTapProxy,
 };
 use crate::macos::permissions::is_accessibility_trusted;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -15,7 +16,6 @@ pub const KEYCODE_ESCAPE: u16 = 53;
 pub const KEYCODE_PERIOD: u16 = 47;
 pub const KEYCODE_COMMA: u16 = 43;
 pub const KEYCODE_GRAVE: u16 = 50;
-pub const KEYCODE_SPACE: u16 = 49;
 pub const KEYCODE_LEFT_ARROW: u16 = 123;
 pub const KEYCODE_RIGHT_ARROW: u16 = 124;
 pub const KEYCODE_DOWN_ARROW: u16 = 125;
@@ -68,58 +68,57 @@ impl HotkeySettings {
             reload_keycode: cfg.reload_keycode(),
         }
     }
-}
 
-fn mod_to_u8(m: ModifierKey) -> u8 {
-    match m {
-        ModifierKey::Cmd => 0,
-        ModifierKey::Opt => 1,
-        ModifierKey::Ctrl => 2,
+    #[inline]
+    fn pack(self) -> u64 {
+        let m: u64 = match self.hold_mod {
+            ModifierKey::Cmd => 0,
+            ModifierKey::Opt => 1,
+            ModifierKey::Ctrl => 2,
+        };
+        m | ((self.trigger_keycode as u64) << 8) | ((self.reload_keycode as u64) << 24)
+    }
+
+    #[inline]
+    fn unpack(raw: u64) -> Self {
+        let hold_mod = match (raw & 0xFF) as u8 {
+            1 => ModifierKey::Opt,
+            2 => ModifierKey::Ctrl,
+            _ => ModifierKey::Cmd,
+        };
+        Self {
+            hold_mod,
+            trigger_keycode: ((raw >> 8) & 0xFFFF) as u16,
+            reload_keycode: ((raw >> 24) & 0xFFFF) as u16,
+        }
     }
 }
 
-fn u8_to_mod(v: u8) -> ModifierKey {
-    match v {
-        1 => ModifierKey::Opt,
-        2 => ModifierKey::Ctrl,
-        _ => ModifierKey::Cmd,
-    }
-}
-
-/// Lock-free hotkey configuration read directly inside the `CGEventTap` callback.
+/// Tear-free lock-free hotkey configuration packed into a single `AtomicU64`,
+/// read directly inside the `CGEventTap` callback.
 pub struct AtomicHotkeyConfig {
-    hold_mod: AtomicU8,
-    trigger_keycode: AtomicU16,
-    reload_keycode: AtomicU16,
+    packed: AtomicU64,
 }
 
 impl AtomicHotkeyConfig {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
-            hold_mod: AtomicU8::new(mod_to_u8(cfg.hold_modifier)),
-            trigger_keycode: AtomicU16::new(cfg.trigger_keycode()),
-            reload_keycode: AtomicU16::new(cfg.reload_keycode()),
+            packed: AtomicU64::new(HotkeySettings::from_config(cfg).pack()),
         }
     }
 
     pub fn update(&self, cfg: &Config) {
-        self.hold_mod
-            .store(mod_to_u8(cfg.hold_modifier), Ordering::Release);
-        self.trigger_keycode
-            .store(cfg.trigger_keycode(), Ordering::Release);
-        self.reload_keycode
-            .store(cfg.reload_keycode(), Ordering::Release);
+        self.packed
+            .store(HotkeySettings::from_config(cfg).pack(), Ordering::Release);
     }
 
+    #[inline]
     pub fn snapshot(&self) -> HotkeySettings {
-        HotkeySettings {
-            hold_mod: u8_to_mod(self.hold_mod.load(Ordering::Acquire)),
-            trigger_keycode: self.trigger_keycode.load(Ordering::Acquire),
-            reload_keycode: self.reload_keycode.load(Ordering::Acquire),
-        }
+        HotkeySettings::unpack(self.packed.load(Ordering::Acquire))
     }
 }
 
+#[inline]
 fn mod_held_exclusive(hold_mod: ModifierKey, cmd: bool, opt: bool, ctrl: bool) -> bool {
     match hold_mod {
         ModifierKey::Cmd => cmd && !opt && !ctrl,
@@ -128,6 +127,7 @@ fn mod_held_exclusive(hold_mod: ModifierKey, cmd: bool, opt: bool, ctrl: bool) -
     }
 }
 
+#[inline]
 fn mod_held_any(hold_mod: ModifierKey, cmd: bool, opt: bool, ctrl: bool) -> bool {
     match hold_mod {
         ModifierKey::Cmd => cmd,
@@ -166,9 +166,7 @@ pub fn classify_key_event(
                     return HotkeyDecision::Consume(HotkeyCommand::Trigger { forward: !shift });
                 }
                 match keycode {
-                    KEYCODE_ESCAPE => {
-                        return HotkeyDecision::Consume(HotkeyCommand::Cancel);
-                    }
+                    KEYCODE_ESCAPE => return HotkeyDecision::Consume(HotkeyCommand::Cancel),
                     KEYCODE_RIGHT_ARROW | KEYCODE_DOWN_ARROW => {
                         return HotkeyDecision::Consume(HotkeyCommand::Move(1));
                     }
@@ -183,10 +181,7 @@ pub fn classify_key_event(
         RawKeyEvent::FlagsChanged {
             cmd, opt, ctrl, ..
         } => {
-            if !hud_active {
-                return HotkeyDecision::PassThrough;
-            }
-            if !mod_held_any(settings.hold_mod, cmd, opt, ctrl) {
+            if hud_active && !mod_held_any(settings.hold_mod, cmd, opt, ctrl) {
                 HotkeyDecision::Consume(HotkeyCommand::Commit)
             } else {
                 HotkeyDecision::PassThrough
@@ -194,17 +189,6 @@ pub fn classify_key_event(
         }
     }
 }
-
-type CGEventTapProxy = *mut c_void;
-type CGEventRef = *mut c_void;
-type CFMachPortRef = *mut c_void;
-
-type CGEventTapCallBack = unsafe extern "C" fn(
-    proxy: CGEventTapProxy,
-    event_type: u32,
-    event: CGEventRef,
-    user_info: *mut c_void,
-) -> CGEventRef;
 
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
@@ -218,30 +202,6 @@ const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 1 << 17;
 const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 1 << 18;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 1 << 19;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 1 << 20;
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGEventTapCreate(
-        tap: u32,
-        place: u32,
-        options: u32,
-        events_of_interest: u64,
-        callback: CGEventTapCallBack,
-        user_info: *mut c_void,
-    ) -> CFMachPortRef;
-    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
-    fn CGEventGetFlags(event: CGEventRef) -> u64;
-    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFMachPortCreateRunLoopSource(
-        allocator: *const c_void,
-        port: CFMachPortRef,
-        order: isize,
-    ) -> CFRunLoopSourceRef;
-}
 
 struct TapContext {
     hotkey_cfg: Arc<AtomicHotkeyConfig>,
@@ -268,14 +228,20 @@ unsafe extern "C" fn event_tap_callback(
         return event;
     }
 
+    let active = ctx.hud_active.load(Ordering::Acquire);
     let flags = CGEventGetFlags(event);
     let cmd = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0;
     let opt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
     let ctrl = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0;
     let shift = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0;
 
+    let settings = ctx.hotkey_cfg.snapshot();
     let raw = match event_type {
         K_CG_EVENT_KEY_DOWN => {
+            // Fast exit for normal typing when HUD is closed and hold modifier isn't held.
+            if !active && !mod_held_exclusive(settings.hold_mod, cmd, opt, ctrl) {
+                return event;
+            }
             let keycode = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
             RawKeyEvent::KeyDown {
                 keycode,
@@ -285,17 +251,20 @@ unsafe extern "C" fn event_tap_callback(
                 shift,
             }
         }
-        K_CG_EVENT_FLAGS_CHANGED => RawKeyEvent::FlagsChanged {
-            cmd,
-            opt,
-            ctrl,
-            shift,
-        },
+        K_CG_EVENT_FLAGS_CHANGED => {
+            if !active {
+                return event;
+            }
+            RawKeyEvent::FlagsChanged {
+                cmd,
+                opt,
+                ctrl,
+                shift,
+            }
+        }
         _ => return event,
     };
 
-    let active = ctx.hud_active.load(Ordering::Acquire);
-    let settings = ctx.hotkey_cfg.snapshot();
     match classify_key_event(raw, settings, active) {
         HotkeyDecision::PassThrough => event,
         HotkeyDecision::Consume(cmd) => {
@@ -315,14 +284,13 @@ pub fn spawn_hotkey_tap(
     std::thread::Builder::new()
         .name("alttab-rs-event-tap".to_string())
         .spawn(move || unsafe {
-            let ctx = Box::new(TapContext {
+            let ctx_ptr = Box::into_raw(Box::new(TapContext {
                 hotkey_cfg,
                 hud_active,
                 tx,
                 wake_main,
                 tap_port: ptr::null_mut(),
-            });
-            let ctx_ptr = Box::into_raw(ctx);
+            }));
 
             let mask = (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
             let mut logged_missing = false;
@@ -540,7 +508,6 @@ mod tests {
                 hold_mod == ModifierKey::Opt,
                 hold_mod == ModifierKey::Ctrl,
             );
-            // Global hold + Shift + . => ReloadConfig
             assert_eq!(
                 classify_key_event(
                     RawKeyEvent::KeyDown {
@@ -555,7 +522,6 @@ mod tests {
                 ),
                 HotkeyDecision::Consume(HotkeyCommand::ReloadConfig)
             );
-            // Global hold + . (no Shift) => PassThrough (preserves macOS ⌘+. Cancel)
             assert_eq!(
                 classify_key_event(
                     RawKeyEvent::KeyDown {
@@ -570,7 +536,6 @@ mod tests {
                 ),
                 HotkeyDecision::PassThrough
             );
-            // While HUD is active: hold + . (no Shift) => ReloadConfig
             assert_eq!(
                 classify_key_event(
                     RawKeyEvent::KeyDown {
@@ -589,19 +554,24 @@ mod tests {
     }
 
     #[test]
-    fn atomic_hotkey_config_updates_live() {
+    fn atomic_hotkey_config_updates_live_and_packs_cleanly() {
         let mut cfg = Config::default();
         let atomic = AtomicHotkeyConfig::from_config(&cfg);
         assert_eq!(atomic.snapshot().hold_mod, ModifierKey::Cmd);
 
-        cfg.hold_modifier = ModifierKey::Opt;
-        cfg.trigger_key = "grave".to_string();
-        cfg.reload_key = ",".to_string();
-        atomic.update(&cfg);
-
-        let snap = atomic.snapshot();
-        assert_eq!(snap.hold_mod, ModifierKey::Opt);
-        assert_eq!(snap.trigger_keycode, KEYCODE_GRAVE);
-        assert_eq!(snap.reload_keycode, KEYCODE_COMMA);
+        for (hold_mod, trig, reload, exp_trig, exp_reload) in [
+            (ModifierKey::Opt, "grave", ",", KEYCODE_GRAVE, KEYCODE_COMMA),
+            (ModifierKey::Ctrl, "65535", "0", 65535, 0),
+            (ModifierKey::Cmd, "tab", ".", KEYCODE_TAB, KEYCODE_PERIOD),
+        ] {
+            cfg.hold_modifier = hold_mod;
+            cfg.trigger_key = trig.to_string();
+            cfg.reload_key = reload.to_string();
+            atomic.update(&cfg);
+            let snap = atomic.snapshot();
+            assert_eq!(snap.hold_mod, hold_mod);
+            assert_eq!(snap.trigger_keycode, exp_trig);
+            assert_eq!(snap.reload_keycode, exp_reload);
+        }
     }
 }

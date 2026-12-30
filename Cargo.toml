@@ -14,26 +14,30 @@ path = "src/main.rs"
 
 [dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3.2", features = [
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
     "NSArray",
-    "NSData",
+    "NSDate",
     "NSDictionary",
+    "NSEnumerator",
     "NSError",
-    "NSGeometry",
     "NSNotification",
     "NSObject",
     "NSOperation",
+    "NSRunLoop",
     "NSString",
-    "NSThread",
-    "NSValue",
     "block2",
 ] }
-objc2-app-kit = { version = "0.3.2", features = [
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "libc",
     "NSApplication",
+    "NSCell",
     "NSColor",
     "NSControl",
     "NSEvent",
     "NSFont",
+    "NSGraphics",
     "NSImage",
     "NSImageView",
     "NSPanel",
@@ -45,47 +49,43 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSVisualEffectView",
     "NSWindow",
     "NSWorkspace",
-    "NSGraphics",
-    "NSAttributedString",
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-quartz-core",
 ] }
-objc2-core-foundation = { version = "0.3.2", features = [
-    "CFArray",
-    "CFBase",
-    "CFData",
-    "CFDictionary",
-    "CFNumber",
-    "CFRunLoop",
-    "CFString",
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
     "CFCGTypes",
 ] }
-objc2-core-graphics = { version = "0.3.2", features = [
-    "CGDirectDisplay",
-    "CGEvent",
-    "CGEventTypes",
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
     "CGImage",
-    "CGWindow",
-    "CGWindowLevel",
 ] }
-objc2-quartz-core = { version = "0.3.2", features = [
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std",
     "CALayer",
     "objc2-core-foundation",
     "objc2-core-graphics",
 ] }
-objc2-screen-capture-kit = { version = "0.3.2", features = [
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
     "SCShareableContent",
     "SCScreenshotManager",
     "SCStream",
     "block2",
+    "objc2-core-foundation",
     "objc2-core-graphics",
 ] }
 block2 = "0.6"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 log = "0.4"
-env_logger = "0.11"
-image = { version = "0.25", default-features = false, features = ["png"] }
+env_logger = { version = "0.11", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
