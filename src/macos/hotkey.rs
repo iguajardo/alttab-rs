@@ -1,4 +1,9 @@
 use crate::config::{Config, ModifierKey};
+use crate::macos::ffi::{
+    kCFRunLoopCommonModes, CFRelease, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRun,
+    CFRunLoopSourceRef,
+};
+use crate::macos::permissions::is_accessibility_trusted;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
@@ -193,9 +198,6 @@ pub fn classify_key_event(
 type CGEventTapProxy = *mut c_void;
 type CGEventRef = *mut c_void;
 type CFMachPortRef = *mut c_void;
-type CFRunLoopSourceRef = *mut c_void;
-type CFRunLoopRef = *mut c_void;
-type CFStringRef = *const c_void;
 
 type CGEventTapCallBack = unsafe extern "C" fn(
     proxy: CGEventTapProxy,
@@ -234,16 +236,11 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    static kCFRunLoopCommonModes: CFStringRef;
     fn CFMachPortCreateRunLoopSource(
         allocator: *const c_void,
         port: CFMachPortRef,
         order: isize,
     ) -> CFRunLoopSourceRef;
-    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
-    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopRun();
-    fn CFRelease(cf: *const c_void);
 }
 
 struct TapContext {
@@ -330,16 +327,18 @@ pub fn spawn_hotkey_tap(
             let mask = (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
             let mut logged_missing = false;
             let tap = loop {
-                let candidate = CGEventTapCreate(
-                    K_CG_SESSION_EVENT_TAP,
-                    K_CG_HEAD_INSERT_EVENT_TAP,
-                    K_CG_EVENT_TAP_OPTION_DEFAULT,
-                    mask,
-                    event_tap_callback,
-                    ctx_ptr as *mut c_void,
-                );
-                if !candidate.is_null() {
-                    break candidate;
+                if is_accessibility_trusted() {
+                    let candidate = CGEventTapCreate(
+                        K_CG_SESSION_EVENT_TAP,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        K_CG_EVENT_TAP_OPTION_DEFAULT,
+                        mask,
+                        event_tap_callback,
+                        ctx_ptr as *mut c_void,
+                    );
+                    if !candidate.is_null() {
+                        break candidate;
+                    }
                 }
                 if !logged_missing {
                     log::error!(

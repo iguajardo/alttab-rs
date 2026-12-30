@@ -5,6 +5,7 @@ use crate::macos::ffi::{
     OwnedCF, OwnedCGImage, PrivateApis, K_CGS_CAPTURE_BEST_RESOLUTION,
     K_CGS_CAPTURE_IGNORE_GLOBAL_CLIP_SHAPE, K_CGS_CAPTURE_NOMINAL_RESOLUTION,
 };
+use crate::macos::permissions::has_screen_recording_permission;
 use crate::state::WindowId;
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -98,7 +99,7 @@ impl ThumbnailCache {
         target_h: usize,
         on_updated: Arc<dyn Fn() + Send + Sync>,
     ) {
-        if backend == CaptureBackend::IconOnly || wids.is_empty() {
+        if backend == CaptureBackend::IconOnly || wids.is_empty() || !has_screen_recording_permission() {
             return;
         }
 
@@ -462,6 +463,15 @@ fn capture_screencapturekit_batch(
     concurrency: usize,
 ) -> HashMap<WindowId, Result<Thumbnail, String>> {
     let mut out = HashMap::new();
+    if !has_screen_recording_permission() {
+        for &wid in wids {
+            out.insert(
+                wid,
+                Err("Screen Recording permission not granted".to_string()),
+            );
+        }
+        return out;
+    }
     let wanted: HashSet<WindowId> = wids.iter().copied().collect();
 
     let sc_windows = match fetch_sc_windows(&wanted) {

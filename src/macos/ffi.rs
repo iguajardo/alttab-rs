@@ -13,7 +13,8 @@ pub type CFNumberRef = *const c_void;
 pub type CFDataRef = *const c_void;
 pub type CFBooleanRef = *const c_void;
 pub type CFAllocatorRef = *const c_void;
-pub type CFRunLoopSourceRef = *const c_void;
+pub type CFRunLoopRef = *mut c_void;
+pub type CFRunLoopSourceRef = *mut c_void;
 pub type AXUIElementRef = *const c_void;
 pub type AXObserverRef = *const c_void;
 pub type CGImageRef = *const c_void;
@@ -25,6 +26,11 @@ pub type CGWindowID = u32;
 pub type CGSWindowCaptureOptions = u32;
 
 pub const K_AX_ERROR_SUCCESS: AXError = 0;
+pub const K_AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
+pub const K_AX_ERROR_NOTIFICATION_UNSUPPORTED: AXError = -25207;
+pub const K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED: AXError = -25209;
+pub const K_AX_ERROR_NOTIFICATION_NOT_REGISTERED: AXError = -25210;
+pub const K_AX_ERROR_API_DISABLED: AXError = -25211;
 pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 pub const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 pub const K_CF_NUMBER_SINT64_TYPE: isize = 4;
@@ -71,10 +77,42 @@ pub type AXObserverCallback = unsafe extern "C" fn(
     refcon: *mut c_void,
 );
 
+#[repr(C)]
+pub struct CFRunLoopSourceContext {
+    pub version: isize,
+    pub info: *mut c_void,
+    pub retain: Option<unsafe extern "C" fn(info: *const c_void) -> *const c_void>,
+    pub release: Option<unsafe extern "C" fn(info: *const c_void)>,
+    pub copy_description: Option<unsafe extern "C" fn(info: *const c_void) -> CFStringRef>,
+    pub equal: Option<unsafe extern "C" fn(info1: *const c_void, info2: *const c_void) -> u8>,
+    pub hash: Option<unsafe extern "C" fn(info: *const c_void) -> usize>,
+    pub schedule: Option<unsafe extern "C" fn(info: *mut c_void, rl: CFRunLoopRef, mode: CFStringRef)>,
+    pub cancel: Option<unsafe extern "C" fn(info: *mut c_void, rl: CFRunLoopRef, mode: CFStringRef)>,
+    pub perform: Option<unsafe extern "C" fn(info: *mut c_void)>,
+}
+
+impl Default for CFRunLoopSourceContext {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: None,
+        }
+    }
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     pub static kCFBooleanTrue: CFBooleanRef;
     pub static kCFBooleanFalse: CFBooleanRef;
+    pub static kCFRunLoopCommonModes: CFStringRef;
 
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: CFTypeRef);
@@ -137,6 +175,19 @@ extern "C" {
         bytes: *const u8,
         length: isize,
     ) -> CFDataRef;
+
+    pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRun();
+    pub fn CFRunLoopStop(rl: CFRunLoopRef);
+    pub fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+    pub fn CFRunLoopSourceCreate(
+        allocator: CFAllocatorRef,
+        order: isize,
+        context: *mut CFRunLoopSourceContext,
+    ) -> CFRunLoopSourceRef;
+    pub fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -145,6 +196,7 @@ extern "C" {
 
     pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -170,6 +222,11 @@ extern "C" {
         element: AXUIElementRef,
         notification: CFStringRef,
         refcon: *mut c_void,
+    ) -> AXError;
+    pub fn AXObserverRemoveNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
     ) -> AXError;
     pub fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
 }

@@ -9,7 +9,8 @@ use crate::macos::ffi::{
     K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ALL,
 };
 use crate::state::{
-    is_switchable_window, Pid, Rect, SpaceId, WindowId, WindowInfo, SLS_TAG_MINIMIZED,
+    is_switchable_window, FocusQueryResult, Pid, Rect, SpaceId, WindowId, WindowInfo,
+    SLS_TAG_MINIMIZED,
 };
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,15 @@ pub struct SpaceTopology {
     pub current_spaces: HashSet<SpaceId>,
     pub space_index_map: HashMap<SpaceId, usize>,
     pub total_spaces: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiscoverySnapshot {
+    pub windows: Vec<WindowInfo>,
+    /// Raw `window_id -> parent_id` mapping from SkyLight (including filtered child sheets/popovers).
+    pub parent_map: HashMap<WindowId, WindowId>,
+    /// Running regular GUI application PIDs (excluding `own_pid`) for per-app `AXObserver` sync.
+    pub regular_pids: Vec<Pid>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,15 +246,12 @@ impl AxWindowCache {
         None
     }
 
-    pub fn focused_window_for_pid(&self, pid: Pid, timeout_secs: f32) -> Option<WindowId> {
+    fn query_window_attr(&self, app_el: &OwnedCF, attr_name: &str) -> Option<WindowId> {
         let get_window_fn = PrivateApis::get().ax_ui_element_get_window?;
-        let k_focused = cf_string("AXFocusedWindow");
+        let k_attr = cf_string(attr_name);
         unsafe {
-            let app_ptr = AXUIElementCreateApplication(pid);
-            let app_el = OwnedCF::from_owned(app_ptr)?;
-            AXUIElementSetMessagingTimeout(app_el.as_ptr(), timeout_secs);
             let mut val: *const c_void = ptr::null();
-            if AXUIElementCopyAttributeValue(app_el.as_ptr(), k_focused.as_ptr(), &mut val)
+            if AXUIElementCopyAttributeValue(app_el.as_ptr(), k_attr.as_ptr(), &mut val)
                 != K_AX_ERROR_SUCCESS
                 || val.is_null()
             {
@@ -260,6 +267,59 @@ impl AxWindowCache {
             }
         }
     }
+
+    pub fn focused_window_for_pid(&self, pid: Pid, timeout_secs: f32) -> Option<WindowId> {
+        let app_el = unsafe { OwnedCF::from_owned(AXUIElementCreateApplication(pid)) }?;
+        unsafe {
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), timeout_secs);
+        }
+        self.query_window_attr(&app_el, "AXFocusedWindow")
+    }
+
+    /// Queries the frontmost application's `AXFocusedWindow`, and only queries `AXMainWindow`
+    /// if `AXFocusedWindow` returned `None` or a window ID not recognized by `known_in_store`.
+    pub fn query_app_focus(
+        &self,
+        pid: Pid,
+        timeout_secs: f32,
+        known_in_store: impl Fn(WindowId) -> bool,
+    ) -> FocusQueryResult {
+        let Some(app_el) = (unsafe { OwnedCF::from_owned(AXUIElementCreateApplication(pid)) }) else {
+            return FocusQueryResult {
+                frontmost_pid: pid,
+                ax_focused_wid: None,
+                ax_main_wid: None,
+            };
+        };
+        unsafe {
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), timeout_secs);
+        }
+        let ax_focused_wid = self.query_window_attr(&app_el, "AXFocusedWindow");
+        let ax_main_wid = match ax_focused_wid {
+            Some(wid) if known_in_store(wid) => None,
+            _ => self.query_window_attr(&app_el, "AXMainWindow"),
+        };
+        FocusQueryResult {
+            frontmost_pid: pid,
+            ax_focused_wid,
+            ax_main_wid,
+        }
+    }
+}
+
+/// Returns the PID of macOS's current frontmost application (must be called on the main thread).
+pub fn frontmost_app_pid() -> Option<Pid> {
+    let ws = NSWorkspace::sharedWorkspace();
+    ws.frontmostApplication().map(|app| app.processIdentifier())
+}
+
+/// Queries SkyLight for a single window's `parent_id` (used lazily when an `AXFocusedWindow`
+/// refers to a filtered child dialog/sheet not already in the discovery snapshot's `parent_map`).
+pub fn query_parent_window_id(wid: WindowId) -> Option<WindowId> {
+    query_sls_window_metadata(&[wid])
+        .get(&wid)
+        .map(|m| m.parent_id)
+        .filter(|&p| p != 0)
 }
 
 pub fn query_space_topology() -> SpaceTopology {
@@ -448,9 +508,18 @@ fn query_sls_window_metadata(wids: &[WindowId]) -> HashMap<WindowId, SlsWindowMe
     out
 }
 
-pub fn discover_windows(ax_cache: &AxWindowCache, own_pid: Pid, cfg: &Config) -> Vec<WindowInfo> {
+pub fn discover_windows_snapshot(
+    ax_cache: &AxWindowCache,
+    own_pid: Pid,
+    cfg: &Config,
+) -> DiscoverySnapshot {
     let topology = query_space_topology();
     let apps = running_app_metadata();
+    let regular_pids: Vec<Pid> = apps
+        .iter()
+        .filter(|(&pid, meta)| meta.is_regular && pid != own_pid)
+        .map(|(&pid, _)| pid)
+        .collect();
 
     let raw_list = unsafe {
         CGWindowListCopyWindowInfo(
@@ -459,7 +528,11 @@ pub fn discover_windows(ax_cache: &AxWindowCache, own_pid: Pid, cfg: &Config) ->
         )
     };
     let Some(list) = (unsafe { OwnedCF::from_owned(raw_list) }) else {
-        return Vec::new();
+        return DiscoverySnapshot {
+            windows: Vec::new(),
+            parent_map: HashMap::new(),
+            regular_pids,
+        };
     };
 
     let count = unsafe { CFArrayGetCount(list.as_ptr()) };
@@ -550,6 +623,7 @@ pub fn discover_windows(ax_cache: &AxWindowCache, own_pid: Pid, cfg: &Config) ->
             has_sls_info: false,
             ax_role: None,
             ax_subrole: None,
+            z_order: i as usize,
         };
 
         if is_switchable_window(&info, own_pid, true, true) {
@@ -561,10 +635,15 @@ pub fn discover_windows(ax_cache: &AxWindowCache, own_pid: Pid, cfg: &Config) ->
     // Batch-query SkyLight window attributes, tags, parent IDs, and titles.
     let candidate_wids: Vec<WindowId> = candidates.iter().map(|w| w.id).collect();
     let sls_meta_map = query_sls_window_metadata(&candidate_wids);
+    let parent_map: HashMap<WindowId, WindowId> = sls_meta_map
+        .iter()
+        .filter(|(_, meta)| meta.parent_id != 0)
+        .map(|(&wid, meta)| (wid, meta.parent_id))
+        .collect();
 
     // Refresh AX metadata only if Accessibility is trusted (avoids hangs/errors otherwise)
     let pids_vec: Vec<Pid> = pids_to_refresh.into_iter().collect();
-    if crate::macos::permissions::check_permissions(false).accessibility {
+    if crate::macos::permissions::is_accessibility_trusted() {
         ax_cache.refresh_current_space_ax(&pids_vec, cfg.ax_timeout_secs);
     }
 
@@ -607,5 +686,13 @@ pub fn discover_windows(ax_cache: &AxWindowCache, own_pid: Pid, cfg: &Config) ->
         }
     }
 
-    result
+    DiscoverySnapshot {
+        windows: result,
+        parent_map,
+        regular_pids,
+    }
+}
+
+pub fn discover_windows(ax_cache: &AxWindowCache, own_pid: Pid, cfg: &Config) -> Vec<WindowInfo> {
+    discover_windows_snapshot(ax_cache, own_pid, cfg).windows
 }

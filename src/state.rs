@@ -46,6 +46,16 @@ pub struct WindowInfo {
     pub ax_role: Option<String>,
     #[serde(default)]
     pub ax_subrole: Option<String>,
+    /// Front-to-back WindowServer Z-order index from `CGWindowListCopyWindowInfo` (lower = closer to front).
+    #[serde(default)]
+    pub z_order: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusQueryResult {
+    pub frontmost_pid: Pid,
+    pub ax_focused_wid: Option<WindowId>,
+    pub ax_main_wid: Option<WindowId>,
 }
 
 const IGNORED_BUNDLE_IDS: &[&str] = &[
@@ -124,6 +134,7 @@ pub fn is_switchable_window(
 pub struct WindowStore {
     windows: HashMap<WindowId, WindowInfo>,
     seq_counter: u64,
+    active_window_id: Option<WindowId>,
 }
 
 impl WindowStore {
@@ -135,6 +146,14 @@ impl WindowStore {
         self.windows.get(&id)
     }
 
+    pub fn contains(&self, id: WindowId) -> bool {
+        self.windows.contains_key(&id)
+    }
+
+    pub fn active_window_id(&self) -> Option<WindowId> {
+        self.active_window_id
+    }
+
     pub fn len(&self) -> usize {
         self.windows.len()
     }
@@ -144,6 +163,7 @@ impl WindowStore {
     }
 
     /// Reconciles newly discovered windows with stored MRU sequence numbers.
+    /// Preserves non-empty titles and MRU sequence numbers while refreshing Z-order.
     /// Returns the IDs of windows that were removed.
     pub fn reconcile(
         &mut self,
@@ -165,7 +185,8 @@ impl WindowStore {
                     win.title = prev.title.clone();
                 }
             } else {
-                // Keep initial discovery order below explicitly focused items.
+                // Keep newly discovered untracked windows below explicitly focused items;
+                // `z_order` preserves their visual front-to-back ordering on the active Space.
                 win.last_focused_seq = 0;
             }
             next.insert(win.id, win);
@@ -179,33 +200,111 @@ impl WindowStore {
             .collect();
 
         self.windows = next;
+        if let Some(active_id) = self.active_window_id {
+            let still_active = self
+                .windows
+                .get(&active_id)
+                .is_some_and(|w| !w.is_minimized);
+            if !still_active {
+                self.active_window_id = None;
+            }
+        }
         removed
     }
 
-    pub fn record_focus(&mut self, wid: WindowId) {
+    /// Marks `wid` as the most recently focused window.
+    /// Idempotent when `wid` is already uniquely at the top of the MRU order.
+    /// Returns `true` if the MRU order changed.
+    pub fn record_focus(&mut self, wid: WindowId) -> bool {
+        let Some(cur_seq) = self.windows.get(&wid).map(|w| w.last_focused_seq) else {
+            return false;
+        };
+
+        let already_unique_top = cur_seq > 0
+            && self
+                .windows
+                .values()
+                .all(|w| w.id == wid || w.last_focused_seq < cur_seq);
+
+        self.active_window_id = Some(wid);
+        if already_unique_top {
+            return false;
+        }
+
         self.seq_counter = self.seq_counter.saturating_add(1);
         if let Some(win) = self.windows.get_mut(&wid) {
             win.last_focused_seq = self.seq_counter;
         }
+        true
     }
 
-    pub fn record_app_activated(&mut self, pid: Pid, focused_wid: Option<WindowId>) {
-        if let Some(wid) = focused_wid {
-            if self.windows.contains_key(&wid) {
-                self.record_focus(wid);
-                return;
+    /// Synchronizes the store with the authoritatively resolved focused window (if any).
+    /// Passing `None` indicates no switchable window currently holds focus (e.g. Desktop).
+    pub fn sync_focused_window(&mut self, resolved_wid: Option<WindowId>) -> bool {
+        match resolved_wid {
+            Some(wid) if self.windows.contains_key(&wid) => self.record_focus(wid),
+            _ => {
+                self.active_window_id = None;
+                false
             }
         }
-        // Fallback: promote the most recently known window belonging to `pid`
-        let candidate = self
-            .windows
-            .values()
-            .filter(|w| w.pid == pid)
-            .max_by_key(|w| (w.last_focused_seq, w.is_on_current_space, w.id))
-            .map(|w| w.id);
-        if let Some(wid) = candidate {
-            self.record_focus(wid);
+    }
+
+    /// Resolves which switchable window in the store is currently focused for `query.frontmost_pid`.
+    ///
+    /// Resolution order:
+    /// 1. `ax_focused_wid` (walking `parent_map` to map sheets/popovers/find bars to their parent window)
+    /// 2. `ax_main_wid` (walking `parent_map` the same way)
+    /// 3. Frontmost (minimum `z_order`) non-minimized window of `frontmost_pid` on the current Space
+    pub fn resolve_focused_window(
+        &self,
+        query: &FocusQueryResult,
+        parent_map: &HashMap<WindowId, WindowId>,
+    ) -> Option<WindowId> {
+        let resolve_candidate = |start_wid: WindowId| -> Option<WindowId> {
+            let mut cur = start_wid;
+            let mut visited = HashSet::new();
+            for _ in 0..8 {
+                if cur == 0 || !visited.insert(cur) {
+                    break;
+                }
+                if let Some(win) = self.windows.get(&cur) {
+                    if win.pid == query.frontmost_pid && !win.is_minimized {
+                        return Some(cur);
+                    }
+                }
+                let next = parent_map
+                    .get(&cur)
+                    .copied()
+                    .filter(|&p| p != 0)
+                    .or_else(|| {
+                        self.windows
+                            .get(&cur)
+                            .map(|w| w.parent_id)
+                            .filter(|&p| p != 0)
+                    });
+                match next {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+            None
+        };
+
+        if let Some(wid) = query.ax_focused_wid.and_then(resolve_candidate) {
+            return Some(wid);
         }
+        if let Some(wid) = query.ax_main_wid.and_then(resolve_candidate) {
+            return Some(wid);
+        }
+
+        // Deterministic Z-order fallback on the active Space: avoids falsely promoting
+        // an off-Space window (e.g. Finder on Desktop 1 when clicking Desktop 3).
+        self.windows
+            .values()
+            .filter(|w| w.pid == query.frontmost_pid && w.is_on_current_space && !w.is_minimized)
+            .min_by_key(|w| (w.z_order, w.id))
+            .map(|w| w.id)
     }
 
     pub fn ordered_windows(&self) -> Vec<WindowInfo> {
@@ -215,6 +314,7 @@ impl WindowStore {
                 .cmp(&a.last_focused_seq)
                 .then_with(|| b.is_on_current_space.cmp(&a.is_on_current_space))
                 .then_with(|| a.is_minimized.cmp(&b.is_minimized))
+                .then_with(|| a.z_order.cmp(&b.z_order))
                 .then_with(|| a.id.cmp(&b.id))
         });
         list
@@ -248,7 +348,12 @@ impl SwitcherSession {
         Self::default()
     }
 
-    pub fn on_trigger(&mut self, forward: bool, ordered: &[WindowId]) -> SwitcherAction {
+    pub fn on_trigger(
+        &mut self,
+        forward: bool,
+        ordered: &[WindowId],
+        has_focused_window: bool,
+    ) -> SwitcherAction {
         if !self.active {
             if ordered.is_empty() {
                 return SwitcherAction::None;
@@ -257,7 +362,11 @@ impl SwitcherSession {
             self.items = ordered.to_vec();
             self.selected_index = if self.items.len() > 1 {
                 if forward {
-                    1
+                    if has_focused_window {
+                        1
+                    } else {
+                        0
+                    }
                 } else {
                     self.items.len() - 1
                 }
@@ -396,6 +505,7 @@ mod tests {
             has_sls_info: false,
             ax_role: None,
             ax_subrole: None,
+            z_order: 0,
         }
     }
 
@@ -508,52 +618,207 @@ mod tests {
     fn store_preserves_mru_and_reports_removals() {
         let cfg = Config::default();
         let mut store = WindowStore::new();
-        let w1 = sample_window(10, 100);
-        let w2 = sample_window(20, 200);
-        let w3 = sample_window(30, 300);
+        let mut w1 = sample_window(10, 100);
+        w1.z_order = 2;
+        let mut w2 = sample_window(20, 200);
+        w2.z_order = 1;
+        let mut w3 = sample_window(30, 300);
+        w3.z_order = 0;
 
-        assert!(store.reconcile(vec![w1.clone(), w2.clone(), w3], 999, &cfg).is_empty());
-        store.record_focus(20);
-        store.record_focus(10);
+        assert!(store
+            .reconcile(vec![w1.clone(), w2.clone(), w3], 999, &cfg)
+            .is_empty());
+        // Before any explicit focus, z_order governs current-space ordering (30 < 20 < 10).
+        assert_eq!(store.ordered_ids(), vec![30, 20, 10]);
+
+        assert!(store.record_focus(20));
+        assert!(store.record_focus(10));
+        // Idempotent when already at the top.
+        assert!(!store.record_focus(10));
         assert_eq!(store.ordered_ids(), vec![10, 20, 30]);
+        assert_eq!(store.active_window_id(), Some(10));
 
         let removed = store.reconcile(vec![w1, w2], 999, &cfg);
         assert_eq!(removed, vec![30]);
         assert_eq!(store.ordered_ids(), vec![10, 20]);
 
-        // Reconciling should preserve focus order
-        store.record_app_activated(200, None);
+        let resolved = store.resolve_focused_window(
+            &FocusQueryResult {
+                frontmost_pid: 200,
+                ax_focused_wid: None,
+                ax_main_wid: None,
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(resolved, Some(20));
+        assert!(store.sync_focused_window(resolved));
         assert_eq!(store.ordered_ids(), vec![20, 10]);
+    }
+
+    #[test]
+    fn resolve_focused_window_prefers_ax_focused_then_parent_then_ax_main_then_z_order() {
+        let cfg = Config::default();
+        let mut store = WindowStore::new();
+        // Same app (pid 100) has two windows: w_back (z=2, older MRU high) and w_front (z=0)
+        let mut w_back = sample_window(10, 100);
+        w_back.z_order = 2;
+        let mut w_front = sample_window(20, 100);
+        w_front.z_order = 0;
+        let mut w_other = sample_window(30, 200);
+        w_other.z_order = 1;
+
+        store.reconcile(vec![w_back, w_front, w_other], 999, &cfg);
+        store.record_focus(10); // w_back was previously focused
+
+        let mut parent_map = HashMap::new();
+        parent_map.insert(999, 20); // Sheet/popover 999 attached to w_front (20)
+        parent_map.insert(1000, 999); // Nested child -> 999 -> 20
+
+        // 1. Direct AXFocusedWindow wins
+        assert_eq!(
+            store.resolve_focused_window(
+                &FocusQueryResult {
+                    frontmost_pid: 100,
+                    ax_focused_wid: Some(20),
+                    ax_main_wid: Some(10),
+                },
+                &parent_map,
+            ),
+            Some(20)
+        );
+
+        // 2. Child AXFocusedWindow resolves via parent_map chain
+        assert_eq!(
+            store.resolve_focused_window(
+                &FocusQueryResult {
+                    frontmost_pid: 100,
+                    ax_focused_wid: Some(1000),
+                    ax_main_wid: Some(10),
+                },
+                &parent_map,
+            ),
+            Some(20)
+        );
+
+        // 3. Unmapped AXFocusedWindow falls back to AXMainWindow
+        assert_eq!(
+            store.resolve_focused_window(
+                &FocusQueryResult {
+                    frontmost_pid: 100,
+                    ax_focused_wid: Some(777),
+                    ax_main_wid: Some(20),
+                },
+                &parent_map,
+            ),
+            Some(20)
+        );
+
+        // 4. Both AX attributes missing -> deterministic z_order fallback picks w_front (z=0),
+        // NOT w_back (which had the higher old MRU seq).
+        assert_eq!(
+            store.resolve_focused_window(
+                &FocusQueryResult {
+                    frontmost_pid: 100,
+                    ax_focused_wid: None,
+                    ax_main_wid: None,
+                },
+                &parent_map,
+            ),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn resolve_focused_window_handles_parent_cycles_minimized_and_off_space_windows() {
+        let cfg = Config::default();
+        let mut store = WindowStore::new();
+
+        let mut w_min = sample_window(10, 100);
+        w_min.is_minimized = true;
+        w_min.z_order = 0;
+
+        let mut w_off_space = sample_window(20, 100);
+        w_off_space.is_on_current_space = false;
+        w_off_space.z_order = 1;
+
+        let mut w_other_pid = sample_window(30, 200);
+        w_other_pid.z_order = 0;
+
+        store.reconcile(vec![w_min, w_off_space, w_other_pid], 999, &cfg);
+
+        // Cycle in parent_map (500 -> 501 -> 500) must terminate safely
+        let mut cyclic_map = HashMap::new();
+        cyclic_map.insert(500, 501);
+        cyclic_map.insert(501, 500);
+
+        // No current-space non-minimized window for pid 100 -> None (e.g. clicking Desktop when Finder only has an off-space window)
+        assert_eq!(
+            store.resolve_focused_window(
+                &FocusQueryResult {
+                    frontmost_pid: 100,
+                    ax_focused_wid: Some(500),
+                    ax_main_wid: Some(10), // minimized -> ignored
+                },
+                &cyclic_map,
+            ),
+            None
+        );
+
+        // Wrong PID in ax_focused_wid (30 belongs to pid 200) must not match pid 100
+        assert_eq!(
+            store.resolve_focused_window(
+                &FocusQueryResult {
+                    frontmost_pid: 100,
+                    ax_focused_wid: Some(30),
+                    ax_main_wid: None,
+                },
+                &HashMap::new(),
+            ),
+            None
+        );
+
+        // Explicit AX confirmation for a non-minimized off-space window still succeeds (e.g. mid Space transition)
+        assert_eq!(
+            store.resolve_focused_window(
+                &FocusQueryResult {
+                    frontmost_pid: 100,
+                    ax_focused_wid: Some(20),
+                    ax_main_wid: None,
+                },
+                &HashMap::new(),
+            ),
+            Some(20)
+        );
     }
 
     #[test]
     fn session_handles_trigger_wrap_commit_cancel_and_removal() {
         let mut s = SwitcherSession::new();
-        assert_eq!(s.on_trigger(true, &[]), SwitcherAction::None);
+        assert_eq!(s.on_trigger(true, &[], true), SwitcherAction::None);
 
         assert_eq!(
-            s.on_trigger(true, &[1, 2, 3]),
+            s.on_trigger(true, &[1, 2, 3], true),
             SwitcherAction::ShowOrUpdate {
                 items: vec![1, 2, 3],
                 selected_index: 1,
             }
         );
         assert_eq!(
-            s.on_trigger(true, &[1, 2, 3]),
+            s.on_trigger(true, &[1, 2, 3], true),
             SwitcherAction::ShowOrUpdate {
                 items: vec![1, 2, 3],
                 selected_index: 2,
             }
         );
         assert_eq!(
-            s.on_trigger(true, &[1, 2, 3]),
+            s.on_trigger(true, &[1, 2, 3], true),
             SwitcherAction::ShowOrUpdate {
                 items: vec![1, 2, 3],
                 selected_index: 0,
             }
         );
         assert_eq!(
-            s.on_trigger(false, &[1, 2, 3]),
+            s.on_trigger(false, &[1, 2, 3], true),
             SwitcherAction::ShowOrUpdate {
                 items: vec![1, 2, 3],
                 selected_index: 2,
@@ -572,7 +837,7 @@ mod tests {
 
         // Cancel flow
         assert_eq!(
-            s.on_trigger(false, &[10, 20]),
+            s.on_trigger(false, &[10, 20], true),
             SwitcherAction::ShowOrUpdate {
                 items: vec![10, 20],
                 selected_index: 1,
@@ -583,10 +848,32 @@ mod tests {
     }
 
     #[test]
+    fn session_selects_index_0_when_no_switchable_window_is_focused() {
+        let mut s = SwitcherSession::new();
+        assert_eq!(
+            s.on_trigger(true, &[10, 20, 30], false),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![10, 20, 30],
+                selected_index: 0,
+            }
+        );
+        assert_eq!(s.on_cancel(), SwitcherAction::Cancel);
+
+        // Backward trigger still wraps to the last item
+        assert_eq!(
+            s.on_trigger(false, &[10, 20, 30], false),
+            SwitcherAction::ShowOrUpdate {
+                items: vec![10, 20, 30],
+                selected_index: 2,
+            }
+        );
+    }
+
+    #[test]
     fn session_single_window_selects_zero() {
         let mut s = SwitcherSession::new();
         assert_eq!(
-            s.on_trigger(true, &[42]),
+            s.on_trigger(true, &[42], true),
             SwitcherAction::ShowOrUpdate {
                 items: vec![42],
                 selected_index: 0,

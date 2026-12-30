@@ -15,8 +15,8 @@ pub struct PermissionStatus {
     pub private_symbols: BTreeMap<String, bool>,
 }
 
-pub fn check_permissions(prompt: bool) -> PermissionStatus {
-    let accessibility = unsafe {
+fn check_accessibility(prompt: bool) -> bool {
+    unsafe {
         let keys = [kAXTrustedCheckOptionPrompt];
         let val = if prompt {
             kCFBooleanTrue
@@ -34,7 +34,21 @@ pub fn check_permissions(prompt: bool) -> PermissionStatus {
         );
         let _dict = OwnedCF::from_owned(dict_ptr);
         AXIsProcessTrustedWithOptions(dict_ptr)
-    };
+    }
+}
+
+/// Fast non-prompting check for Accessibility trust (avoids Screen Recording IPC and symbol map allocation).
+pub fn is_accessibility_trusted() -> bool {
+    check_accessibility(false)
+}
+
+/// Fast non-prompting check for Screen Recording permission (`CGPreflightScreenCaptureAccess`).
+pub fn has_screen_recording_permission() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn check_permissions(prompt: bool) -> PermissionStatus {
+    let accessibility = check_accessibility(prompt);
 
     let screen_recording = unsafe {
         if prompt && !CGPreflightScreenCaptureAccess() {

@@ -1,21 +1,30 @@
 use alttab_rs::config::Config;
+use alttab_rs::macos::ax_observer::AxObserverManager;
 use alttab_rs::macos::capture::{capture_batch, save_cg_image_as_png, ThumbnailCache};
 use alttab_rs::macos::focus::focus_window;
 use alttab_rs::macos::hotkey::{spawn_hotkey_tap, AtomicHotkeyConfig, HotkeyCommand};
-use alttab_rs::macos::observer::{WorkspaceEvent, WorkspaceObserver};
-use alttab_rs::macos::permissions::check_permissions;
-use alttab_rs::macos::windows::{discover_windows, AxWindowCache};
-use alttab_rs::state::{SwitcherAction, SwitcherSession, WindowStore};
+use alttab_rs::macos::observer::{SystemEvent, WorkspaceObserver};
+use alttab_rs::macos::permissions::{check_permissions, is_accessibility_trusted};
+use alttab_rs::macos::windows::{
+    discover_windows, discover_windows_snapshot, frontmost_app_pid, query_parent_window_id,
+    AxWindowCache,
+};
+use alttab_rs::state::{
+    FocusQueryResult, Pid, SwitcherAction, SwitcherSession, WindowId, WindowStore,
+};
 use alttab_rs::ui::hud::HudController;
 use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::NSOperationQueue;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const COMMIT_GUARD_WINDOW: Duration = Duration::from_millis(250);
 
 static SIGHUP_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -361,25 +370,136 @@ fn run_hud_preview(cfg: Config, own_pid: i32, secs: u64) {
     );
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingCommit {
+    wid: WindowId,
+    pid: Pid,
+    at: Instant,
+}
+
 struct DaemonState {
     store: WindowStore,
     session: SwitcherSession,
     ax_cache: AxWindowCache,
+    ax_observers: Option<AxObserverManager>,
     thumbs: ThumbnailCache,
     hud: HudController,
     cfg: Config,
     hotkey_cfg: Arc<AtomicHotkeyConfig>,
-    own_pid: i32,
+    own_pid: Pid,
+    pending_commit: Option<PendingCommit>,
     hud_active_flag: Arc<AtomicBool>,
     thumbs_dirty_flag: Arc<AtomicBool>,
     toast_gen: Arc<AtomicU64>,
     toast_hide_gen: Arc<AtomicU64>,
     wake_fn: Arc<dyn Fn() + Send + Sync>,
     hotkey_rx: mpsc::Receiver<HotkeyCommand>,
-    workspace_rx: mpsc::Receiver<WorkspaceEvent>,
+    system_rx: mpsc::Receiver<SystemEvent>,
 }
 
 impl DaemonState {
+    fn refresh_windows(&mut self) -> (Vec<WindowId>, HashMap<WindowId, WindowId>) {
+        let snapshot = discover_windows_snapshot(&self.ax_cache, self.own_pid, &self.cfg);
+        let removed = self
+            .store
+            .reconcile(snapshot.windows, self.own_pid, &self.cfg);
+        self.ax_cache.prune(&removed);
+        self.thumbs.prune(&removed);
+        if let Some(ref ax_obs) = self.ax_observers {
+            ax_obs.sync_pids(&snapshot.regular_pids);
+        }
+        (removed, snapshot.parent_map)
+    }
+
+    fn should_suppress_for_commit(&mut self, pid: Pid, resolved_wid: Option<WindowId>) -> bool {
+        let Some(pc) = self.pending_commit else {
+            return false;
+        };
+        if pc.at.elapsed() >= COMMIT_GUARD_WINDOW || pid != pc.pid {
+            self.pending_commit = None;
+            return false;
+        }
+        if resolved_wid == Some(pc.wid) {
+            self.pending_commit = None;
+            return false;
+        }
+        true
+    }
+
+    fn sync_live_focus(
+        &mut self,
+        parent_map: &HashMap<WindowId, WindowId>,
+        apply_commit_guard: bool,
+    ) -> Option<WindowId> {
+        let Some(front_pid) = frontmost_app_pid() else {
+            self.store.sync_focused_window(None);
+            return None;
+        };
+        if front_pid == self.own_pid {
+            return self.store.active_window_id();
+        }
+
+        let query = if is_accessibility_trusted() {
+            self.ax_cache
+                .query_app_focus(front_pid, self.cfg.ax_timeout_secs, |wid| {
+                    self.store
+                        .get(wid)
+                        .is_some_and(|w| w.pid == front_pid && !w.is_minimized)
+                })
+        } else {
+            FocusQueryResult {
+                frontmost_pid: front_pid,
+                ax_focused_wid: None,
+                ax_main_wid: None,
+            }
+        };
+
+        // Lazily enrich parent_map when AX reports a filtered child dialog/sheet not already mapped.
+        let mut enriched_parents;
+        let effective_parents = if let Some(missing_wid) = [query.ax_focused_wid, query.ax_main_wid]
+            .into_iter()
+            .flatten()
+            .find(|&wid| !self.store.contains(wid) && !parent_map.contains_key(&wid))
+        {
+            enriched_parents = parent_map.clone();
+            let mut cur = missing_wid;
+            for _ in 0..4 {
+                let Some(parent) = query_parent_window_id(cur) else {
+                    break;
+                };
+                enriched_parents.insert(cur, parent);
+                if self.store.contains(parent) || enriched_parents.contains_key(&parent) {
+                    break;
+                }
+                cur = parent;
+            }
+            &enriched_parents
+        } else {
+            parent_map
+        };
+
+        let resolved = self
+            .store
+            .resolve_focused_window(&query, effective_parents);
+
+        if apply_commit_guard && self.should_suppress_for_commit(front_pid, resolved) {
+            return self.store.active_window_id();
+        }
+
+        self.store.sync_focused_window(resolved);
+        resolved
+    }
+
+    fn refresh_thumbnail_bg(&self, wid: WindowId) {
+        self.thumbs.refresh_async(
+            vec![wid],
+            self.cfg.capture_backend,
+            self.cfg.thumbnail_width as usize,
+            self.cfg.thumbnail_height as usize,
+            Arc::new(|| {}),
+        );
+    }
+
     fn show_toast_briefly(&mut self, msg: &str) {
         let gen = self.toast_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.hud.show_toast(msg);
@@ -410,10 +530,11 @@ impl DaemonState {
                 self.cfg = report.config;
                 self.hotkey_cfg.update(&self.cfg);
                 self.thumbs.set_concurrency(self.cfg.capture_concurrency);
-                let discovered = discover_windows(&self.ax_cache, self.own_pid, &self.cfg);
-                let removed = self.store.reconcile(discovered, self.own_pid, &self.cfg);
-                self.ax_cache.prune(&removed);
-                self.thumbs.prune(&removed);
+                if let Some(ref ax_obs) = self.ax_observers {
+                    ax_obs.set_timeout(self.cfg.ax_timeout_secs);
+                }
+                let (_, parent_map) = self.refresh_windows();
+                self.sync_live_focus(&parent_map, false);
 
                 let shortcut = self.cfg.shortcut_label();
                 if report.loaded_paths.is_empty() {
@@ -441,55 +562,108 @@ impl DaemonState {
         if SIGHUP_PENDING.swap(false, Ordering::AcqRel) {
             self.reload_config();
         }
-        while let Ok(ev) = self.workspace_rx.try_recv() {
+
+        let mut needs_refresh = false;
+        let mut needs_focus_sync = false;
+        let mut space_changed = false;
+        let mut app_terminated = false;
+        let mut fast_focus_candidate: Option<(Pid, WindowId)> = None;
+
+        while let Ok(ev) = self.system_rx.try_recv() {
             match ev {
-                WorkspaceEvent::AppActivated(pid) => {
-                    let focused_wid = if check_permissions(false).accessibility {
-                        self.ax_cache
-                            .focused_window_for_pid(pid, self.cfg.ax_timeout_secs)
-                    } else {
-                        None
-                    };
-                    let discovered = discover_windows(&self.ax_cache, self.own_pid, &self.cfg);
-                    let removed = self.store.reconcile(discovered, self.own_pid, &self.cfg);
-                    self.ax_cache.prune(&removed);
-                    self.thumbs.prune(&removed);
-                    self.store.record_app_activated(pid, focused_wid);
-                    if let Some(wid) = focused_wid {
-                        self.thumbs.refresh_async(
-                            vec![wid],
-                            self.cfg.capture_backend,
-                            self.cfg.thumbnail_width as usize,
-                            self.cfg.thumbnail_height as usize,
-                            Arc::new(|| {}),
-                        );
+                SystemEvent::AppActivated(pid) => {
+                    if let Some(ref ax_obs) = self.ax_observers {
+                        ax_obs.attach_pid(pid);
+                    }
+                    needs_refresh = true;
+                    needs_focus_sync = true;
+                    fast_focus_candidate = None;
+                }
+                SystemEvent::AppLaunched(pid) => {
+                    if let Some(ref ax_obs) = self.ax_observers {
+                        ax_obs.attach_pid(pid);
                     }
                 }
-                WorkspaceEvent::SpaceChanged => {
-                    let discovered = discover_windows(&self.ax_cache, self.own_pid, &self.cfg);
-                    let removed = self.store.reconcile(discovered, self.own_pid, &self.cfg);
-                    self.ax_cache.prune(&removed);
-                    self.thumbs.prune(&removed);
-                    if !self.session.active {
-                        self.hud.sync_active_space();
+                SystemEvent::AppTerminated(pid) => {
+                    if let Some(ref ax_obs) = self.ax_observers {
+                        ax_obs.detach_pid(pid);
+                    }
+                    needs_refresh = true;
+                    needs_focus_sync = true;
+                    app_terminated = true;
+                    fast_focus_candidate = None;
+                }
+                SystemEvent::AppHidden(_)
+                | SystemEvent::AppUnhidden(_)
+                | SystemEvent::AxWindowCreated { .. }
+                | SystemEvent::AxWindowStateChanged { .. } => {
+                    needs_refresh = true;
+                    needs_focus_sync = true;
+                    fast_focus_candidate = None;
+                }
+                SystemEvent::SpaceChanged => {
+                    needs_refresh = true;
+                    needs_focus_sync = true;
+                    space_changed = true;
+                    fast_focus_candidate = None;
+                }
+                SystemEvent::AxFocusChanged { pid, wid }
+                | SystemEvent::AxMainWindowChanged { pid, wid } => {
+                    if let Some(w) = wid {
+                        let is_known_visible = self
+                            .store
+                            .get(w)
+                            .is_some_and(|info| info.pid == pid && !info.is_minimized);
+                        if is_known_visible {
+                            if !needs_refresh {
+                                fast_focus_candidate = Some((pid, w));
+                            }
+                        } else if frontmost_app_pid() == Some(pid) {
+                            needs_refresh = true;
+                            needs_focus_sync = true;
+                            fast_focus_candidate = None;
+                        }
+                    } else if frontmost_app_pid() == Some(pid) {
+                        needs_focus_sync = true;
                     }
                 }
-                WorkspaceEvent::AppTerminated(_pid) => {
-                    let discovered = discover_windows(&self.ax_cache, self.own_pid, &self.cfg);
-                    let removed = self.store.reconcile(discovered, self.own_pid, &self.cfg);
-                    self.ax_cache.prune(&removed);
-                    self.thumbs.prune(&removed);
-                    if let SwitcherAction::ShowOrUpdate {
-                        items,
-                        selected_index,
-                    } = self.session.on_windows_removed(&removed)
-                    {
-                        self.render_hud(&items, selected_index);
-                    } else if !self.session.active {
-                        self.hud_active_flag.store(false, Ordering::Release);
-                        self.hud.hide();
-                    }
+            }
+        }
+
+        if needs_refresh {
+            let (removed, parent_map) = self.refresh_windows();
+            if app_terminated && self.session.active {
+                if let SwitcherAction::ShowOrUpdate {
+                    items,
+                    selected_index,
+                } = self.session.on_windows_removed(&removed)
+                {
+                    self.render_hud(&items, selected_index);
+                } else if !self.session.active {
+                    self.hud_active_flag.store(false, Ordering::Release);
+                    self.hud.hide();
                 }
+            }
+            if space_changed && !self.session.active {
+                self.hud.sync_active_space();
+            }
+            if needs_focus_sync && !self.session.active {
+                if let Some(wid) = self.sync_live_focus(&parent_map, true) {
+                    self.refresh_thumbnail_bg(wid);
+                }
+            }
+        } else if let Some((pid, wid)) = fast_focus_candidate {
+            if !self.session.active
+                && frontmost_app_pid() == Some(pid)
+                && !self.should_suppress_for_commit(pid, Some(wid))
+            {
+                self.store.record_focus(wid);
+                self.refresh_thumbnail_bg(wid);
+            }
+        } else if needs_focus_sync && !self.session.active {
+            let empty_parents = HashMap::new();
+            if let Some(wid) = self.sync_live_focus(&empty_parents, true) {
+                self.refresh_thumbnail_bg(wid);
             }
         }
 
@@ -497,13 +671,16 @@ impl DaemonState {
             let action = match cmd {
                 HotkeyCommand::Trigger { forward } => {
                     if !self.session.active {
-                        let discovered = discover_windows(&self.ax_cache, self.own_pid, &self.cfg);
-                        let removed = self.store.reconcile(discovered, self.own_pid, &self.cfg);
-                        self.ax_cache.prune(&removed);
-                        self.thumbs.prune(&removed);
+                        // User explicitly started a switch: live OS focus is authoritative.
+                        self.pending_commit = None;
+                        let (_, parent_map) = self.refresh_windows();
+                        let active_wid = self.sync_live_focus(&parent_map, false);
+                        let ordered = self.store.ordered_ids();
+                        self.session
+                            .on_trigger(forward, &ordered, active_wid.is_some())
+                    } else {
+                        self.session.on_trigger(forward, &[], true)
                     }
-                    let ordered = self.store.ordered_ids();
-                    self.session.on_trigger(forward, &ordered)
                 }
                 HotkeyCommand::Move(delta) => self.session.on_move(delta),
                 HotkeyCommand::Commit => self.session.on_modifier_release(),
@@ -545,6 +722,11 @@ impl DaemonState {
                     self.hud_active_flag.store(false, Ordering::Release);
                     self.hud.hide();
                     if let Some(win) = self.store.get(wid).cloned() {
+                        self.pending_commit = Some(PendingCommit {
+                            wid,
+                            pid: win.pid,
+                            at: Instant::now(),
+                        });
                         self.store.record_focus(wid);
                         if let Err(err) = focus_window(&win, &self.ax_cache) {
                             log::warn!("Failed to focus window {wid}: {err}");
@@ -604,7 +786,7 @@ fn run_daemon(cfg: Config, own_pid: i32) {
     }
 
     let (hotkey_tx, hotkey_rx) = mpsc::channel();
-    let (workspace_tx, workspace_rx) = mpsc::channel();
+    let (system_tx, system_rx) = mpsc::channel();
     let hud_active_flag = Arc::new(AtomicBool::new(false));
     let thumbs_dirty_flag = Arc::new(AtomicBool::new(false));
     let toast_gen = Arc::new(AtomicU64::new(0));
@@ -616,19 +798,8 @@ fn run_daemon(cfg: Config, own_pid: i32) {
     }
 
     let ax_cache = AxWindowCache::new();
-    let mut store = WindowStore::new();
-    let initial = discover_windows(&ax_cache, own_pid, &cfg);
-    store.reconcile(initial, own_pid, &cfg);
-
+    let store = WindowStore::new();
     let thumbs = ThumbnailCache::new(cfg.capture_concurrency);
-    let initial_ids = store.ordered_ids();
-    thumbs.refresh_async(
-        initial_ids,
-        cfg.capture_backend,
-        cfg.thumbnail_width as usize,
-        cfg.thumbnail_height as usize,
-        Arc::new(|| {}),
-    );
 
     // Safety: DaemonState is only ever accessed on the main thread via `dispatch_to_main`.
     struct MainThreadState(Mutex<DaemonState>);
@@ -640,18 +811,20 @@ fn run_daemon(cfg: Config, own_pid: i32) {
         store,
         session: SwitcherSession::new(),
         ax_cache,
+        ax_observers: None,
         thumbs,
         hud: HudController::new(mtm),
         cfg: cfg.clone(),
         hotkey_cfg: Arc::clone(&hotkey_cfg),
         own_pid,
+        pending_commit: None,
         hud_active_flag: Arc::clone(&hud_active_flag),
         thumbs_dirty_flag: Arc::clone(&thumbs_dirty_flag),
         toast_gen: Arc::clone(&toast_gen),
         toast_hide_gen: Arc::clone(&toast_hide_gen),
         wake_fn: noop_wake,
         hotkey_rx,
-        workspace_rx,
+        system_rx,
     })));
 
     let wake_fn: Arc<dyn Fn() + Send + Sync> = {
@@ -666,8 +839,33 @@ fn run_daemon(cfg: Config, own_pid: i32) {
         })
     };
 
+    let ax_observers = match AxObserverManager::spawn(
+        own_pid,
+        cfg.ax_timeout_secs,
+        system_tx.clone(),
+        Arc::clone(&wake_fn),
+    ) {
+        Ok(mgr) => Some(mgr),
+        Err(err) => {
+            log::error!("Failed to spawn per-app AXObserver manager: {err}");
+            None
+        }
+    };
+
     if let Ok(mut guard) = main_state.0.lock() {
         guard.wake_fn = Arc::clone(&wake_fn);
+        guard.ax_observers = ax_observers;
+        // Seed initial window list, attach AX observers to running regular apps, and sync live focus.
+        let (_, parent_map) = guard.refresh_windows();
+        guard.sync_live_focus(&parent_map, false);
+        let initial_ids = guard.store.ordered_ids();
+        guard.thumbs.refresh_async(
+            initial_ids,
+            guard.cfg.capture_backend,
+            guard.cfg.thumbnail_width as usize,
+            guard.cfg.thumbnail_height as usize,
+            Arc::new(|| {}),
+        );
     }
 
     // Watch SIGHUP flag so `kill -HUP <pid>` triggers instant live config reload.
@@ -683,7 +881,7 @@ fn run_daemon(cfg: Config, own_pid: i32) {
             });
     }
 
-    let _observer = WorkspaceObserver::register(workspace_tx, Arc::clone(&wake_fn));
+    let _observer = WorkspaceObserver::register(system_tx, Arc::clone(&wake_fn));
     if let Err(err) = spawn_hotkey_tap(
         hotkey_cfg,
         Arc::clone(&hud_active_flag),
