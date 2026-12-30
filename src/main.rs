@@ -20,16 +20,47 @@ use objc2_foundation::NSOperationQueue;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const COMMIT_GUARD_WINDOW: Duration = Duration::from_millis(250);
 
 static SIGHUP_PENDING: AtomicBool = AtomicBool::new(false);
+static SIGHUP_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_sighup(_sig: libc::c_int) {
     SIGHUP_PENDING.store(true, Ordering::Release);
+    let fd = SIGHUP_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+/// Creates a self-pipe `(read_fd, write_fd)` for zero-wakeup `SIGHUP` delivery:
+/// both ends are `FD_CLOEXEC`, `write_fd` is `O_NONBLOCK` (async-signal-safe),
+/// and `read_fd` blocks in the kernel until a signal arrives.
+fn create_sighup_pipe() -> Option<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return None;
+        }
+        for fd in fds {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        let w_flags = libc::fcntl(fds[1], libc::F_GETFL);
+        if w_flags >= 0 {
+            let _ = libc::fcntl(fds[1], libc::F_SETFL, w_flags | libc::O_NONBLOCK);
+        }
+    }
+    Some((fds[0], fds[1]))
 }
 
 #[derive(Serialize)]
@@ -793,6 +824,14 @@ fn run_daemon(cfg: Config, own_pid: i32) {
     let toast_hide_gen = Arc::new(AtomicU64::new(0));
     let hotkey_cfg = Arc::new(AtomicHotkeyConfig::from_config(&cfg));
 
+    let sighup_read_fd = if let Some((read_fd, write_fd)) = create_sighup_pipe() {
+        SIGHUP_WRITE_FD.store(write_fd, Ordering::Release);
+        Some(read_fd)
+    } else {
+        log::warn!("Failed to create SIGHUP self-pipe; SIGHUP live reload disabled");
+        None
+    };
+
     unsafe {
         libc::signal(libc::SIGHUP, handle_sighup as *const () as libc::sighandler_t);
     }
@@ -868,15 +907,30 @@ fn run_daemon(cfg: Config, own_pid: i32) {
         );
     }
 
-    // Watch SIGHUP flag so `kill -HUP <pid>` triggers instant live config reload.
-    {
+    // Block on the SIGHUP self-pipe so `kill -HUP <pid>` triggers instant live config reload
+    // with zero polling and zero idle CPU wakeups.
+    if let Some(read_fd) = sighup_read_fd {
         let wake_sighup = Arc::clone(&wake_fn);
         let _ = std::thread::Builder::new()
             .name("alttab-rs-sighup".to_string())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(200));
-                if SIGHUP_PENDING.load(Ordering::Acquire) {
-                    wake_sighup();
+            .spawn(move || {
+                let mut buf = [0u8; 16];
+                loop {
+                    let n = unsafe {
+                        libc::read(
+                            read_fd,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                        )
+                    };
+                    if n > 0 {
+                        wake_sighup();
+                    } else if n == 0
+                        || std::io::Error::last_os_error().kind()
+                            != std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
                 }
             });
     }
